@@ -7,6 +7,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
+import pandas as pd
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -41,7 +43,7 @@ from src.marketplaces.flipkart.create_flipkart_return_intelligence_v2 import (
     SPREADSHEET_META_PATH,
     read_table,
 )
-from src.marketplaces.flipkart.flipkart_utils import clean_fsn, normalize_text, parse_float
+from src.marketplaces.flipkart.flipkart_utils import TARGET_FSN_PATH, clean_fsn, normalize_text, parse_float
 
 STREAMLIT_APP_PATH = PROJECT_ROOT / "src" / "dashboard" / "flipkart_streamlit_app.py"
 LOOKER_TAB_NAMES = [
@@ -75,6 +77,13 @@ def row_totals(rows: Sequence[Dict[str, str]], field: str) -> int:
     return sum(1 for row in rows if normalize_text(row.get(field, "")))
 
 
+def load_target_fsns() -> set[str]:
+    if not TARGET_FSN_PATH.exists():
+        return set()
+    frame = pd.read_csv(TARGET_FSN_PATH, dtype=str, keep_default_na=False).fillna("")
+    return {clean_fsn(row.get("FSN", "")) for _, row in frame.iterrows() if clean_fsn(row.get("FSN", ""))}
+
+
 def recompute_rate(detail_rows: Sequence[Dict[str, str]], bucket: str, fsn: str, sold_count: int) -> float | None:
     count = sum(1 for row in detail_rows if clean_fsn(row.get("FSN", "")) == fsn and normalize_text(row.get("Return_Bucket", "")) == bucket)
     if sold_count <= 0:
@@ -95,6 +104,7 @@ def main() -> None:
     customer_summary_headers, customer_summary_rows = load_sheet_rows(sheets_service, spreadsheet_id, CUSTOMER_SUMMARY_TAB)
     courier_summary_headers, courier_summary_rows = load_sheet_rows(sheets_service, spreadsheet_id, COURIER_SUMMARY_TAB)
     pivot_headers, pivot_rows = load_sheet_rows(sheets_service, spreadsheet_id, RETURN_TYPE_PIVOT_TAB)
+    target_fsns = load_target_fsns()
 
     order_id_present_count = count_present(detail_rows, "Order_ID")
     order_item_id_present_count = count_present(detail_rows, "Order_Item_ID")
@@ -117,6 +127,10 @@ def main() -> None:
 
     customer_summary_by_fsn = {clean_fsn(row.get("FSN", "")): row for row in customer_summary_rows if clean_fsn(row.get("FSN", ""))}
     courier_summary_by_fsn = {clean_fsn(row.get("FSN", "")): row for row in courier_summary_rows if clean_fsn(row.get("FSN", ""))}
+    detail_non_target_fsn_count = sum(1 for row in detail_rows if clean_fsn(row.get("FSN", "")) and clean_fsn(row.get("FSN", "")) not in target_fsns)
+    customer_summary_non_target_fsn_count = sum(1 for row in customer_summary_rows if clean_fsn(row.get("FSN", "")) and clean_fsn(row.get("FSN", "")) not in target_fsns)
+    courier_summary_non_target_fsn_count = sum(1 for row in courier_summary_rows if clean_fsn(row.get("FSN", "")) and clean_fsn(row.get("FSN", "")) not in target_fsns)
+    pivot_non_target_fsn_count = sum(1 for row in pivot_rows if clean_fsn(row.get("FSN", "")) and clean_fsn(row.get("FSN", "")) not in target_fsns)
 
     customer_source_safe = True
     courier_source_safe = True
@@ -174,6 +188,10 @@ def main() -> None:
         "order_item_id_exists": order_item_id_present_count > 0,
         "customer_return_rate_is_customer_only": customer_source_safe,
         "courier_return_rate_is_courier_only": courier_source_safe,
+        "detail_rows_are_master_fsns_only": detail_non_target_fsn_count == 0,
+        "customer_summary_rows_are_master_fsns_only": customer_summary_non_target_fsn_count == 0,
+        "courier_summary_rows_are_master_fsns_only": courier_summary_non_target_fsn_count == 0,
+        "return_type_pivot_rows_are_master_fsns_only": pivot_non_target_fsn_count == 0,
         "unknown_return_rows_reasonable": unknown_rows_reasonable,
         "streamlit_app_compiles": streamlit_compile_ok,
         "generated_tabs_exist": generated_tabs_exist,
@@ -187,6 +205,8 @@ def main() -> None:
         warnings.append("one or more local output CSVs are missing")
     if summary_mismatch_count:
         warnings.append("one or more summary rates do not exactly match the source detail rows")
+    if detail_non_target_fsn_count or customer_summary_non_target_fsn_count or courier_summary_non_target_fsn_count or pivot_non_target_fsn_count:
+        warnings.append("one or more return tabs include FSNs outside the master target FSN file")
     if not raw_files_present:
         warnings.append("raw return input files are missing")
     if order_id_warning:
@@ -215,6 +235,10 @@ def main() -> None:
         "return_type_pivot_rows": len(pivot_rows),
         "order_id_present_count": order_id_present_count,
         "order_item_id_present_count": order_item_id_present_count,
+        "detail_non_target_fsn_count": detail_non_target_fsn_count,
+        "customer_summary_non_target_fsn_count": customer_summary_non_target_fsn_count,
+        "courier_summary_non_target_fsn_count": courier_summary_non_target_fsn_count,
+        "pivot_non_target_fsn_count": pivot_non_target_fsn_count,
         "checks": checks,
         "warnings": warnings,
         "spreadsheet_id": spreadsheet_id,

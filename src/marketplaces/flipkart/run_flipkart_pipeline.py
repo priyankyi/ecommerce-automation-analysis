@@ -140,8 +140,6 @@ def _audit_passed(summary: Dict[str, Any]) -> bool:
         and int(summary.get("return_rate_mismatch_count", 0)) == 0
         and int(summary.get("numeric_parse_issue_count", 0)) == 0
         and int(summary.get("settlement_present_but_zero_net_settlement_count", 0)) == 0
-        and int(summary.get("orders_present_but_zero_sales_count", 0)) <= 2
-        and int(summary.get("pnl_present_but_zero_net_earnings_count", 0)) <= 2
     )
 
 

@@ -21,6 +21,7 @@ from src.marketplaces.flipkart.flipkart_utils import (
     LOG_DIR,
     NORMALIZED_ORDERS_PATH,
     OUTPUT_DIR,
+    TARGET_FSN_PATH,
     SKU_ANALYSIS_PATH,
     append_csv_log,
     clean_fsn,
@@ -536,6 +537,16 @@ def load_raw_return_rows() -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], 
     return rows, debug_rows, detected_columns
 
 
+def load_target_fsn_set() -> set[str]:
+    if not TARGET_FSN_PATH.exists():
+        raise FileNotFoundError(f"Missing required file: {TARGET_FSN_PATH}")
+    try:
+        frame = pd.read_csv(TARGET_FSN_PATH, dtype=str, keep_default_na=False).fillna("")
+    except Exception as exc:
+        raise RuntimeError(f"Unable to read target FSN file: {TARGET_FSN_PATH}") from exc
+    return {clean_fsn(row.get("FSN", "")) for _, row in frame.iterrows() if clean_fsn(row.get("FSN", ""))}
+
+
 def get_metadata(sheets_service, spreadsheet_id: str) -> Dict[str, Any]:
     return retry(
         lambda: sheets_service.spreadsheets()
@@ -654,12 +665,18 @@ def append_source(record: Dict[str, Any], source_name: str) -> None:
     record["Source_File"] = "; ".join(dict.fromkeys(values))
 
 
-def build_detail_rows(raw_rows: Sequence[Dict[str, str]], identity_lookup: Dict[str, Dict[str, str]], order_item_lookup: Dict[str, str]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def build_detail_rows(
+    raw_rows: Sequence[Dict[str, str]],
+    identity_lookup: Dict[str, Dict[str, str]],
+    order_item_lookup: Dict[str, str],
+    target_fsns: set[str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     run_id = f"FLIPKART_RETURN_INTELLIGENCE_V2_{now_iso().replace(':', '').replace('-', '').replace('T', '_')}"
     timestamp = now_iso()
     records: Dict[str, Dict[str, Any]] = {}
     source_counts = Counter()
     duplicate_rows_removed = 0
+    non_target_rows_skipped = 0
 
     for index, row in enumerate(raw_rows):
         if not any(normalize_text(value) for value in row.values()):
@@ -681,6 +698,9 @@ def build_detail_rows(raw_rows: Sequence[Dict[str, str]], identity_lookup: Dict[
         fsn = clean_fsn(row.get("FSN", ""))
         if not fsn and order_item_id:
             fsn = clean_fsn(order_item_lookup.get(order_item_id, ""))
+        if fsn and fsn not in target_fsns:
+            non_target_rows_skipped += 1
+            continue
         identity = identity_lookup.get(fsn, {})
         merged_fields = {
             "Return_ID": normalize_identifier(row.get("Return_ID", "")),
@@ -727,6 +747,10 @@ def build_detail_rows(raw_rows: Sequence[Dict[str, str]], identity_lookup: Dict[
     detail_rows = []
     for record in records.values():
         row = {header: normalize_text(record.get(header, "")) for header in DETAIL_HEADERS}
+        if not normalize_text(row.get("Return_Type", "")):
+            row["Return_Type"] = "unknown_return"
+        if not normalize_text(row.get("Return_Bucket", "")):
+            row["Return_Bucket"] = "unknown_return"
         detail_rows.append(row)
 
     detail_rows.sort(key=lambda row: (row.get("FSN", ""), row.get("Order_Item_ID", ""), row.get("Return_ID", "")))
@@ -735,6 +759,8 @@ def build_detail_rows(raw_rows: Sequence[Dict[str, str]], identity_lookup: Dict[
         "source_counts": dict(source_counts),
         "deduped_return_rows": len(detail_rows),
         "duplicate_return_rows_removed": duplicate_rows_removed,
+        "non_target_rows_skipped": non_target_rows_skipped,
+        "target_fsn_count": len(target_fsns),
         "raw_return_rows": len(raw_rows),
         "detail_rows": len(detail_rows),
     }
@@ -1056,9 +1082,10 @@ def create_flipkart_return_intelligence_v2() -> Dict[str, Any]:
     sheets_service, _, _ = build_services()
 
     raw_rows, debug_rows, detected_columns = load_raw_return_rows()
+    target_fsns = load_target_fsn_set()
     identity_lookup = build_identity_lookup()
     order_item_lookup = build_order_item_lookup()
-    detail_rows, summary = build_detail_rows(raw_rows, identity_lookup, order_item_lookup)
+    detail_rows, summary = build_detail_rows(raw_rows, identity_lookup, order_item_lookup, target_fsns)
 
     customer_rows = split_rows(detail_rows, "customer_return")
     courier_rows = split_rows(detail_rows, "courier_return")

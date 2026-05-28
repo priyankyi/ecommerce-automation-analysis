@@ -17,6 +17,8 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.dashboard.dashboard_google_sheets import load_dashboard_payload as load_dashboard_payload_from_sheet
 from src.marketplaces.flipkart.flipkart_utils import clean_fsn, normalize_key, normalize_text, parse_float
 
+TARGET_FSN_PATH = PROJECT_ROOT / "data" / "output" / "marketplaces" / "flipkart" / "flipkart_target_fsns.csv"
+
 SOURCE_TABS = [
     "LOOKER_FLIPKART_EXECUTIVE_SUMMARY",
     "LOOKER_FLIPKART_FSN_METRICS",
@@ -238,6 +240,30 @@ def dataframe_or_empty(df: pd.DataFrame) -> pd.DataFrame:
     return df.copy()
 
 
+def load_target_fsn_set() -> set[str]:
+    if not TARGET_FSN_PATH.exists():
+        return set()
+    try:
+        frame = pd.read_csv(TARGET_FSN_PATH, dtype=str, keep_default_na=False).fillna("")
+    except Exception:
+        return set()
+    return {clean_fsn(row.get("FSN", "")) for _, row in frame.iterrows() if clean_fsn(row.get("FSN", ""))}
+
+
+def filter_frame_to_master_fsns(df: pd.DataFrame, master_fsns: set[str]) -> pd.DataFrame:
+    if df.empty or "FSN" not in df.columns or not master_fsns:
+        return dataframe_or_empty(df)
+    filtered = dataframe_or_empty(df)
+    filtered["FSN"] = filtered["FSN"].map(clean_fsn)
+    return filtered[filtered["FSN"].isin(master_fsns)].copy()
+
+
+def filter_frames_to_master_fsns(frames: Dict[str, pd.DataFrame], master_fsns: set[str]) -> Dict[str, pd.DataFrame]:
+    if not master_fsns:
+        return {name: dataframe_or_empty(df) for name, df in frames.items()}
+    return {name: filter_frame_to_master_fsns(df, master_fsns) for name, df in frames.items()}
+
+
 def first_available_frame(frames: Dict[str, pd.DataFrame], tab_names: Sequence[str]) -> tuple[pd.DataFrame, str]:
     for tab_name in tab_names:
         df = dataframe_or_empty(frames.get(tab_name, pd.DataFrame()))
@@ -433,7 +459,13 @@ def style_status_value(value: Any) -> str:
 
 
 def load_dashboard_payload() -> Dict[str, Any]:
-    return load_dashboard_payload_from_sheet()
+    payload = load_dashboard_payload_from_sheet()
+    master_fsns = load_target_fsn_set()
+    if master_fsns:
+        payload = dict(payload)
+        payload["frames"] = filter_frames_to_master_fsns(payload.get("frames", {}), master_fsns)
+        payload["master_fsn_scope_count"] = len(master_fsns)
+    return payload
 
 
 def build_fsn_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -1945,16 +1977,13 @@ def build_fsn_candidates(frames: Dict[str, pd.DataFrame], search_filters: Dict[s
     base_df = build_fsn_index(dataframe_or_empty(frames[FSN_METRICS_TAB]))
     if base_df.empty:
         return base_df
-    base_df = apply_global_search(base_df, search_filters, ["FSN", "SKU_ID", "Product_Title", "Category"])
+    fsn_search = normalize_text((search_filters or {}).get("fsn", ""))
+    if fsn_search:
+        base_df = filter_by_query(base_df, fsn_search, ["FSN"])
     display_df = base_df.copy()
-    display_df["Display_Label"] = display_df.apply(
-        lambda row: " | ".join(
-            part for part in [normalize_text(row.get("FSN", "")), normalize_text(row.get("SKU_ID", "")), normalize_text(row.get("Product_Title", ""))] if part
-        ),
-        axis=1,
-    )
+    display_df["Display_Label"] = display_df["FSN"]
     display_df = display_df[display_df["Display_Label"].map(bool)]
-    return display_df.sort_values(by=[column for column in ["Product_Title", "FSN"] if column in display_df.columns], kind="stable")
+    return display_df.sort_values(by=["FSN"], kind="stable")
 
 
 def selected_rows_for_fsn(df: pd.DataFrame, fsn: str) -> pd.DataFrame:
@@ -1994,12 +2023,13 @@ def render_fsn_drilldown(frames: Dict[str, pd.DataFrame], search_filters: Dict[s
         "A single-FSN operating view that pulls together the matching metrics, alerts, actions, ads, returns, listings, and quality signals.",
         latest_non_blank_value(dataframe_or_empty(frames[FSN_METRICS_TAB]), ["Run_ID"]),
     )
+    st.caption("FSN-only matching is enforced here. SKU search is ignored on this page so the selector stays aligned with the master FSN list.")
     if candidates.empty:
         st.info("No FSNs matched the current search.")
         return
     selected_label = st.selectbox("Select an FSN", candidates["Display_Label"].tolist(), index=0)
     selected_row = candidates[candidates["Display_Label"] == selected_label].iloc[0]
-    selected_fsn = clean_fsn(selected_row.get("FSN", ""))
+    selected_fsn = clean_fsn(selected_label)
 
     fsn_metrics_df = selected_rows_for_fsn(dataframe_or_empty(frames[FSN_METRICS_TAB]), selected_fsn)
     alerts_df = selected_rows_for_fsn(dataframe_or_empty(frames[ALERTS_TAB]), selected_fsn)

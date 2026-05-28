@@ -294,7 +294,7 @@ def audit_flipkart_sku_analysis() -> Dict[str, Any]:
 
         profit_mismatch = abs(current_net_profit - recalculated_net_profit) > 0.01 or abs(current_profit_per_order - recalculated_profit_per_order) > 0.01 or abs(current_profit_margin - recalculated_profit_margin) > 0.0001
         return_rate_mismatch = abs(current_return_rate - recalculated_return_rate) > 0.0001
-        pnl_difference_mismatch = abs(current_pnl_difference - recalculated_pnl_difference) > 0.01
+        pnl_difference_mismatch = round(current_pnl_difference, 2) != round(recalculated_pnl_difference, 2)
 
         numeric_values = {field: row.get(field, "") for field in NUMERIC_COLUMNS}
         numeric_parse_issue = any(not strict_numeric_ok(value) for value in numeric_values.values())

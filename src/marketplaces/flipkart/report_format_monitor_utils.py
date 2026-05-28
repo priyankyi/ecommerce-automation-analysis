@@ -375,7 +375,7 @@ def compare_entries(
         header_change_count: int,
         severity: str,
         drift_status: str,
-        suggested_action: str,
+        suggested_action: str = "",
         last_updated: Optional[str] = None,
     ) -> Dict[str, Any]:
         return {
@@ -772,6 +772,7 @@ def compare_entries(
             "",
             str(curr.get("column_count", "")),
             "",
+            [],
             as_header_list(curr.get("normalized_headers", [])) if current_class == "Data Sheet" else [],
             len(as_header_list(curr.get("normalized_headers", []))) if current_class == "Data Sheet" else 0,
             severity,

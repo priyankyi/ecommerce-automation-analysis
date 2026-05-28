@@ -34,7 +34,10 @@ from src.marketplaces.flipkart.flipkart_utils import (
 )
 
 SPREADSHEET_META_PATH = PROJECT_ROOT / "data" / "output" / "master_sku_sheet.json"
-RAW_LISTING_PATH = PROJECT_ROOT / "data" / "input" / "marketplaces" / "flipkart" / "raw" / "Listing.xls"
+RAW_LISTING_CANDIDATES = (
+    PROJECT_ROOT / "data" / "input" / "marketplaces" / "flipkart" / "raw" / "Listing.xls",
+    PROJECT_ROOT / "data" / "input" / "marketplaces" / "flipkart" / "raw" / "Listings.xls",
+)
 
 LOG_PATH = LOG_DIR / "flipkart_listing_presence_workflow_log.csv"
 
@@ -48,6 +51,13 @@ SOURCE_TABS = [
     "FLIPKART_ACTIVE_TASKS",
     "FLIPKART_ACTION_TRACKER",
 ]
+
+
+def resolve_raw_listing_path() -> Path:
+    for candidate in RAW_LISTING_CANDIDATES:
+        if candidate.exists():
+            return candidate
+    return RAW_LISTING_CANDIDATES[0]
 
 PRESENCE_HEADERS = [
     "FSN",
@@ -450,7 +460,7 @@ def build_presence_rows(
                 "Listing_Presence_Status": listing_presence_status,
                 "Possible_Issue": possible_issue,
                 "Suggested_Action": suggested_action,
-                "Data_Source": "Listing.xls + flipkart_target_fsns.csv + flipkart_fsn_bridge.csv + flipkart_sku_analysis.csv",
+                "Data_Source": "Listing(s).xls + flipkart_target_fsns.csv + flipkart_fsn_bridge.csv + flipkart_sku_analysis.csv",
                 "Last_Updated": updated_at,
             }
         )
@@ -492,7 +502,7 @@ def build_presence_rows(
             "Inactive_Reason": "",
             "Rejected_Reason": "",
             "Correction_Required": suggested_action,
-            "Source_Report": "Listing.xls active report only",
+            "Source_Report": "Listing(s).xls active report only",
             "Suggested_Action": suggested_action,
             "Priority": priority,
             "Owner": "",
@@ -563,8 +573,10 @@ def run_workflow() -> Dict[str, Any]:
     ensure_directories()
     if not SPREADSHEET_META_PATH.exists():
         raise FileNotFoundError(f"Missing required file: {SPREADSHEET_META_PATH}")
-    if not RAW_LISTING_PATH.exists():
-        raise FileNotFoundError(f"Missing required file: {RAW_LISTING_PATH}")
+    raw_listing_path = resolve_raw_listing_path()
+    if not raw_listing_path.exists():
+        candidates = ", ".join(str(path.name) for path in RAW_LISTING_CANDIDATES)
+        raise FileNotFoundError(f"Missing required file: one of {candidates}")
     for path in [TARGET_FSN_PATH, FSN_BRIDGE_PATH, SKU_ANALYSIS_PATH]:
         if not path.exists():
             raise FileNotFoundError(f"Missing required file: {path}")
@@ -584,7 +596,7 @@ def run_workflow() -> Dict[str, Any]:
     tracker_headers, tracker_rows = read_table(sheets_service, spreadsheet_id, "FLIPKART_ACTION_TRACKER")
     sku_headers, sku_rows = read_table(sheets_service, spreadsheet_id, "FLIPKART_SKU_ANALYSIS")
 
-    listing_sheet_name, listing_rows = load_listing_workbook(RAW_LISTING_PATH)
+    listing_sheet_name, listing_rows = load_listing_workbook(raw_listing_path)
     active_lookup, all_lookup = build_listing_lookups(listing_rows)
     source_maps = build_source_maps()
     target_map = source_maps["target"]
