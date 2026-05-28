@@ -56,6 +56,7 @@ def run_checks() -> dict[str, Any]:
     checks["dashboard_files_not_required_by_api_app"] = not _dashboard_files_required_by_api_app(app_text, integration_root)
     checks["streamlit_app_imports_isolated"] = _streamlit_app_imports_isolated(app_text)
     checks["order_item_lookup_is_read_only"] = _order_item_lookup_is_read_only(app_text)
+    checks["monthly_sync_is_read_only"] = _monthly_sync_is_read_only()
 
     failed = [name for name, value in checks.items() if value is False]
     status = "FAIL" if failed else "PASS"
@@ -112,6 +113,10 @@ def _safe_output_files_redacted() -> bool:
         output_dir / "api_return_rate_missing_denominator.csv",
         output_dir / "api_monthly_orders_detail.csv",
         output_dir / "api_monthly_returns_detail.csv",
+        output_dir / "api_return_event_detail.csv",
+        output_dir / "api_return_event_fsn_sku_summary.csv",
+        output_dir / "api_sales_cohort_order_detail.csv",
+        output_dir / "api_sales_cohort_fsn_sku_summary.csv",
         output_dir / "api_monthly_fsn_sku_summary.csv",
         output_dir / "api_monthly_fsn_sku_summary.json",
         output_dir / "api_monthly_sync_run_summary.json",
@@ -133,6 +138,10 @@ def _monthly_sync_output_redacted() -> bool:
     for filename in (
         "api_monthly_orders_detail.csv",
         "api_monthly_returns_detail.csv",
+        "api_return_event_detail.csv",
+        "api_return_event_fsn_sku_summary.csv",
+        "api_sales_cohort_order_detail.csv",
+        "api_sales_cohort_fsn_sku_summary.csv",
         "api_monthly_fsn_sku_summary.csv",
         "api_monthly_fsn_sku_summary.json",
         "api_monthly_sync_run_summary.json",
@@ -218,6 +227,14 @@ def _monthly_sync_does_not_call_reports_api() -> bool:
     if not monthly_sync_text:
         return False
     forbidden_markers = ("/sellers/v2/reports", "/reports/", "fetch_report", "profit_loss_report", "settlement_report")
+    return not any(marker in monthly_sync_text for marker in forbidden_markers)
+
+
+def _monthly_sync_is_read_only() -> bool:
+    monthly_sync_text = _read_text(REPO_ROOT / "src/integrations/flipkart_seller_api/monthly_sync.py").lower()
+    if not monthly_sync_text:
+        return False
+    forbidden_markers = ("/dispatch", "/manifest", "/cancel", "update_inventory", "update_price", "return_action")
     return not any(marker in monthly_sync_text for marker in forbidden_markers)
 
 

@@ -33,7 +33,7 @@ def main() -> int:
     )
     status = report.get("status") or "ERROR"
     if status != "ERROR":
-        status = "API_MONTHLY_SYNC_COMPLETENESS_READY"
+        status = "API_MONTHLY_SYNC_SEMANTICS_READY"
     pagination = report.get("pagination_diagnostics") or {}
     join = report.get("join_diagnostics") or {}
     denominator_metrics = report.get("denominator_metrics") or {
@@ -47,6 +47,8 @@ def main() -> int:
     }
     output_paths = report.get("output_paths") or {}
     files_changed = [path for path in output_paths.values() if path]
+    return_event_view = report.get("return_event_view") or {}
+    sales_cohort_view = report.get("sales_cohort_view") or {}
     payload = {
         "status": status,
         "date_from": report.get("date_from") or args.date_from,
@@ -57,10 +59,27 @@ def main() -> int:
         "courier_return_rows": report.get("courier_return_rows") or 0,
         "joined_return_rows": report.get("joined_return_rows") or 0,
         "summary_rows": report.get("summary_rows") or 0,
+        "return_event_rows": report.get("return_event_rows") or 0,
+        "return_event_summary_rows": report.get("return_event_summary_rows") or 0,
+        "sales_cohort_order_rows": report.get("sales_cohort_order_rows") or 0,
+        "sales_cohort_summary_rows": report.get("sales_cohort_summary_rows") or 0,
         "customer_return_rate_populated_count": report.get("customer_return_rate_populated_count") or 0,
         "courier_return_rate_populated_count": report.get("courier_return_rate_populated_count") or 0,
         "missing_denominator_summary_rows": report.get("missing_denominator_summary_rows") or report.get("missing_denominator_rows") or 0,
         "denominator_metrics": denominator_metrics,
+        "return_event_view": {
+            "rows": return_event_view.get("rows") or 0,
+            "summary_rows": return_event_view.get("summary_rows") or 0,
+            "comments_count": return_event_view.get("comments_count") or 0,
+            "customer_return_rows": return_event_view.get("customer_return_rows") or 0,
+            "courier_return_rows": return_event_view.get("courier_return_rows") or 0,
+        },
+        "sales_cohort_view": {
+            "order_rows": sales_cohort_view.get("order_rows") or 0,
+            "summary_rows": sales_cohort_view.get("summary_rows") or 0,
+            "customer_return_rate_populated_count": sales_cohort_view.get("customer_return_rate_populated_count") or 0,
+            "courier_return_rate_populated_count": sales_cohort_view.get("courier_return_rate_populated_count") or 0,
+        },
         "pagination_diagnostics": {
             "order_endpoint": pagination.get("order_endpoint") or "",
             "customer_return_endpoint": pagination.get("customer_return_endpoint") or "",
@@ -103,11 +122,13 @@ def main() -> int:
         "distinct_order_item_join_required": report.get("distinct_order_item_join_required") or 0,
         "distinct_order_item_join_completed": report.get("distinct_order_item_join_completed") or 0,
         "completeness_status": report.get("completeness_status") or "PARTIAL_UNKNOWN",
+        "semantic_warning": report.get("semantic_warning")
+        or "Return Event View and Sales Cohort View answer different business questions.",
         "files_changed": files_changed,
         "validation": {
             "monthly_sync": "PASS" if status != "ERROR" else "FAIL",
         },
-        "next_step": "If diagnostics are clean, add COGS/manual cost join next.",
+        "next_step": "After semantic split is verified, add internal COGS/manual cost join.",
         "safety_caps": report.get("safety_caps") or {},
         "output_paths": report.get("output_paths") or {},
         "warnings": report.get("warnings") or [],

@@ -1360,6 +1360,42 @@ python -m src.safety.check_repo_safety
 - Hard constraints reaffirmed: do not touch the current report-based Flipkart dashboard, do not touch the current Google Sheet, do not touch Google Ads, do not call Reports API, do not call write/action endpoints, do not print secrets/tokens/auth headers/raw payload/customer data, keep outputs as safe normalized CSV/JSON only, and keep API P&L disabled because Reports API is blocked
 - Next step: if the large sync improves coverage enough for the use case, add COGS/manual cost join next
 
+### API Monthly Sync Large Sync Verified - 2026-05-28
+- Latest verified result: `status=API_MONTHLY_SYNC_COMPLETENESS_READY`
+- Latest large sync result: `date_from=2026-05-01`, `date_to=2026-05-31`, `order_rows=248`, `return_rows=1249`, `customer_return_rows=625`, `courier_return_rows=624`, `joined_return_rows=1249`, `summary_rows=449`
+- Latest join result: `distinct_order_item_join_required=1136`, `distinct_order_item_join_completed=1136`, `join_missing_count=0`, `join_cap_reached=false`, `cache_rows=1136`
+- Latest rate result: `customer_return_rate_populated_count=449`, `courier_return_rate_populated_count=449`
+- Remaining diagnostic issue: `completeness_status=PARTIAL_ORDER_PAGINATION_UNCLEAR`
+- Latest pagination diagnostics: `order_pagination_stop_reason=UNAVAILABLE`, `customer_return_pagination_stop_reason=UNAVAILABLE`, `courier_return_pagination_stop_reason=UNAVAILABLE`
+- Latest suspicious metric combination: `summary_rows=449`, `customer_return_rate_populated_count=449`, `missing_denominator_rows=385`
+- Interpretation: join cache is working and all required return `orderItemId` joins completed, but pagination stop reasons and denominator metric definitions still need clarification before adding COGS/manual cost join
+- Next patch goal: distinguish pagination stop reasons as `COMPLETE_NO_MORE_PAGES`, `STOPPED_AT_CAP`, `NEXT_URL_FAILED`, `NEXT_URL_MISSING_WHILE_HAS_MORE`, `API_ERROR_AFTER_PARTIAL_FETCH`, and `UNKNOWN_STOP_REASON`, and clarify whether `missing_denominator_rows` is summary-row-based or return-detail-row-based
+- Hard constraints reaffirmed: do not touch the current report-based Flipkart dashboard, do not touch the current Google Sheet, do not touch Google Ads, do not call Reports API, do not use write/action endpoints, do not print secrets/tokens/auth headers/raw payload/customer data, and do not commit credentials or generated output files
+
+### API Monthly Sync Semantic Fix v3 - Next
+- Latest verified result: `status=API_MONTHLY_SYNC_COMPLETENESS_READY`
+- Latest large sync result: `date_from=2026-05-01`, `date_to=2026-05-31`, `order_rows=249`, `return_rows=1249`, `customer_return_rows=625`, `courier_return_rows=624`, `joined_return_rows=1249`, `summary_rows=452`
+- Latest join result: `distinct_return_order_item_ids=1134`, `distinct_order_item_join_required=1134`, `distinct_order_item_join_completed=1134`, `join_missing_count=0`, `join_cap_reached=false`, `cache_rows=1149`
+- Latest interpretation: return `orderItemId` to SKU/FSN join is solved, return-event intelligence is strong, but true return-rate denominator coverage is still weak
+- Latest pagination issue: `order_pagination_stop_reason=NEXT_URL_FAILED`, `order_last_http_status=500`, `customer_return_pagination_stop_reason=NEXT_URL_FAILED`, `customer_return_last_safe_error=Request cap reached for this run`, `courier_return_pagination_stop_reason=NEXT_URL_FAILED`, `courier_return_last_safe_error=Request cap reached for this run`
+- Latest denominator issue: `summary_rows=452`, `ready_denominator_summary_rows=40`, `partial_denominator_summary_rows=29`, `missing_denominator_summary_rows=383`, `customer_return_rate_populated_count=69`, `courier_return_rate_populated_count=69`
+- Semantic correction: split the monthly view into `return_event_summary` for returns created/modified in the selected date range and `sales_cohort_summary` for orders delivered/fulfilled in the selected order date range with returns attached by cohort `orderItemId`
+- Semantic rule: `Customer_Return_Rate` and `Courier_Return_Rate` should be cohort-based on delivered/fulfilled denominator rows, while the return-event view should stay focused on comments, reasons, and operational investigation
+- Next build goal: Monthly Sync Semantic Fix v3
+- Required next flow: rename/current monthly summary as `return_event_summary` where appropriate, add `sales_cohort_summary`, fetch or join returns by cohort `orderItemId`, keep return-event comments/reasons separate, and fix stop reasons to `STOPPED_AT_REQUEST_BUDGET`, `STOPPED_AT_PAGE_CAP`, `NEXT_URL_FAILED`, `API_ERROR_AFTER_PARTIAL_FETCH`, `COMPLETE_NO_MORE_PAGES`
+- Hard constraints reaffirmed: do not add COGS yet, do not call Reports API, do not use write endpoints, and do not touch the current report-based dashboard
+
+### API Monthly Sync Semantic Fix v3 - Verified - 2026-05-28
+- Latest verified result: `status=API_MONTHLY_SYNC_SEMANTICS_READY`
+- Latest large sync result: `date_from=2026-05-01`, `date_to=2026-05-31`, `order_rows=267`, `return_rows=1248`, `customer_return_rows=624`, `courier_return_rows=624`, `joined_return_rows=1248`, `summary_rows=806`
+- Latest split-view result: `return_event_rows=1248`, `return_event_summary_rows=351`, `sales_cohort_order_rows=267`, `sales_cohort_summary_rows=455`
+- Latest stop reasons: `order_pagination_stop_reason=NEXT_URL_FAILED`, `customer_return_pagination_stop_reason=STOPPED_AT_REQUEST_BUDGET`, `courier_return_pagination_stop_reason=STOPPED_AT_REQUEST_BUDGET`
+- Latest denominator result: `ready_denominator_summary_rows=40`, `partial_denominator_summary_rows=30`, `missing_denominator_summary_rows=385`, `customer_return_rate_populated_count=70`, `courier_return_rate_populated_count=70`
+- Latest semantic warning: `Return Event View and Sales Cohort View answer different business questions.`
+- Latest verified outputs: `api_return_event_detail.csv`, `api_return_event_fsn_sku_summary.csv`, `api_sales_cohort_order_detail.csv`, `api_sales_cohort_fsn_sku_summary.csv`, `api_monthly_fsn_sku_summary.csv/json`, `api_monthly_sync_run_summary.json`
+- Validation completed: `py_compile=PASS`, `monthly_sync=PASS`, `isolation=PASS`, `safety=PASS`
+- Hard constraints reaffirmed: do not call Reports API, do not use write endpoints, and keep the report dashboard untouched
+
 ## Strict Rules
 - Read this context file first in every new Codex chat
 - Do not delete existing files

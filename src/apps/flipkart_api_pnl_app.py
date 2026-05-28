@@ -16,6 +16,10 @@ from src.integrations.flipkart_seller_api.monthly_sync import (
     MONTHLY_RETURNS_DETAIL_FILENAME,
     MONTHLY_RUN_SUMMARY_JSON_FILENAME,
     MONTHLY_SUMMARY_FILENAME,
+    RETURN_EVENT_DETAIL_FILENAME,
+    RETURN_EVENT_SUMMARY_FILENAME,
+    SALES_COHORT_ORDER_DETAIL_FILENAME,
+    SALES_COHORT_SUMMARY_FILENAME,
 )
 from src.integrations.flipkart_seller_api.orders import lookup_order_item
 
@@ -139,6 +143,10 @@ def _load_monthly_required_outputs() -> dict[str, bool]:
     required_files = [
         MONTHLY_ORDERS_DETAIL_FILENAME,
         MONTHLY_RETURNS_DETAIL_FILENAME,
+        RETURN_EVENT_DETAIL_FILENAME,
+        RETURN_EVENT_SUMMARY_FILENAME,
+        SALES_COHORT_ORDER_DETAIL_FILENAME,
+        SALES_COHORT_SUMMARY_FILENAME,
         MONTHLY_SUMMARY_FILENAME,
         MONTHLY_RUN_SUMMARY_JSON_FILENAME,
     ]
@@ -399,6 +407,164 @@ def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None
     )
 
 
+def _render_return_event_intelligence(
+    run_summary: dict[str, Any] | None,
+    return_event_summary_frame: pd.DataFrame,
+    return_event_detail_frame: pd.DataFrame,
+) -> None:
+    st.info("Return event view shows returns raised in the selected date range.")
+    view = (run_summary or {}).get("return_event_view") or {}
+    cols = st.columns(5)
+    cols[0].metric("Return event rows", str(_safe_int(view.get("rows") or len(return_event_detail_frame))))
+    cols[1].metric("Summary rows", str(_safe_int(view.get("summary_rows") or len(return_event_summary_frame))))
+    cols[2].metric("Comments", str(_safe_int(view.get("comments_count"))))
+    cols[3].metric("Customer returns", str(_safe_int(view.get("customer_return_rows"))))
+    cols[4].metric("Courier returns", str(_safe_int(view.get("courier_return_rows"))))
+    st.caption("No true return rate is claimed in the return event view.")
+
+    summary_columns = [
+        "fsn",
+        "sku",
+        "product_title",
+        "customer_return_count",
+        "courier_return_count",
+        "total_return_count",
+        "comments_count",
+        "top_customer_return_reason",
+        "top_customer_return_sub_reason",
+        "top_courier_return_reason",
+        "top_courier_return_sub_reason",
+        "sample_comment_available",
+        "return_event_status",
+        "denominator_status",
+    ]
+    existing_summary_columns = [column for column in summary_columns if column in return_event_summary_frame.columns]
+    if return_event_summary_frame.empty:
+        st.info("No return event summary rows are available.")
+    else:
+        st.dataframe(
+            _prepare_display_frame(
+                return_event_summary_frame[existing_summary_columns],
+                string_columns=existing_summary_columns,
+            ),
+            use_container_width=True,
+        )
+
+    st.subheader("Return Event Detail")
+    detail_columns = [
+        "return_source",
+        "return_id",
+        "order_item_id",
+        "order_id",
+        "sku",
+        "fsn",
+        "listing_id",
+        "product_title",
+        "return_reason",
+        "return_sub_reason",
+        "comments",
+        "comments_present",
+        "return_status",
+        "created_at",
+        "modified_at",
+        "completed_at",
+        "tracking_id",
+        "join_status",
+    ]
+    existing_detail_columns = [column for column in detail_columns if column in return_event_detail_frame.columns]
+    if return_event_detail_frame.empty:
+        st.info("No return event detail rows are available.")
+    else:
+        st.dataframe(
+            _prepare_display_frame(
+                return_event_detail_frame[existing_detail_columns],
+                string_columns=existing_detail_columns,
+            ),
+            use_container_width=True,
+        )
+
+
+def _render_sales_cohort_return_rate(
+    run_summary: dict[str, Any] | None,
+    sales_cohort_summary_frame: pd.DataFrame,
+    sales_cohort_orders_frame: pd.DataFrame,
+) -> None:
+    st.info("Sales cohort view estimates return rate for order items in selected date range.")
+    view = (run_summary or {}).get("sales_cohort_view") or {}
+    cols = st.columns(5)
+    cols[0].metric("Order rows", str(_safe_int(view.get("order_rows") or len(sales_cohort_orders_frame))))
+    cols[1].metric("Summary rows", str(_safe_int(view.get("summary_rows") or len(sales_cohort_summary_frame))))
+    cols[2].metric("Customer rates populated", str(_safe_int(view.get("customer_return_rate_populated_count"))))
+    cols[3].metric("Courier rates populated", str(_safe_int(view.get("courier_return_rate_populated_count"))))
+    cols[4].metric("Denominator rows", str(_safe_int((run_summary or {}).get("ready_denominator_summary_rows") or 0)))
+    st.caption("Customer and courier return rates only appear when the cohort denominator is ready.")
+
+    summary_columns = [
+        "fsn",
+        "sku",
+        "product_title",
+        "listing_id",
+        "order_item_count",
+        "ordered_qty",
+        "delivered_or_fulfilled_qty",
+        "cancelled_qty",
+        "customer_return_qty",
+        "courier_return_qty",
+        "total_return_qty",
+        "customer_return_rate",
+        "courier_return_rate",
+        "total_return_rate",
+        "customer_return_risk_level",
+        "courier_return_risk_level",
+        "total_return_pressure_level",
+        "denominator_status",
+        "cohort_status",
+    ]
+    existing_summary_columns = [column for column in summary_columns if column in sales_cohort_summary_frame.columns]
+    if sales_cohort_summary_frame.empty:
+        st.info("No sales cohort summary rows are available.")
+    else:
+        st.dataframe(
+            _display_monthly_rate_frame(
+                _prepare_display_frame(
+                    sales_cohort_summary_frame[existing_summary_columns],
+                    string_columns=existing_summary_columns,
+                )
+            ),
+            use_container_width=True,
+        )
+
+    st.subheader("Sales Cohort Detail")
+    detail_columns = [
+        "order_item_id",
+        "order_id",
+        "shipment_id",
+        "sku",
+        "fsn",
+        "listing_id",
+        "product_title",
+        "order_date",
+        "order_status",
+        "shipment_status",
+        "quantity",
+        "customer_return_count",
+        "courier_return_count",
+        "total_return_count",
+        "return_join_status",
+    ]
+    existing_detail_columns = [column for column in detail_columns if column in sales_cohort_orders_frame.columns]
+    if sales_cohort_orders_frame.empty:
+        st.info("No sales cohort order detail rows are available.")
+    else:
+        st.dataframe(
+            _prepare_display_frame(
+                sales_cohort_orders_frame[existing_detail_columns],
+                string_columns=existing_detail_columns,
+            ),
+            use_container_width=True,
+        )
+
+
 def _render_monthly_drilldown(summary_frame: pd.DataFrame, orders_frame: pd.DataFrame, returns_frame: pd.DataFrame) -> None:
     if summary_frame.empty:
         st.info("No summary rows available for drilldown.")
@@ -512,21 +678,24 @@ def _render_monthly_control_tower() -> None:
     st.subheader("API Monthly Control Tower")
     monthly_flags = _load_monthly_required_outputs()
     run_summary = _load_monthly_json()
-    orders_frame = _load_monthly_frame(MONTHLY_ORDERS_DETAIL_FILENAME)
-    returns_frame = _load_monthly_frame(MONTHLY_RETURNS_DETAIL_FILENAME)
-    summary_frame = _load_monthly_frame(MONTHLY_SUMMARY_FILENAME)
+    return_event_detail_frame = _load_monthly_frame(RETURN_EVENT_DETAIL_FILENAME)
+    return_event_summary_frame = _load_monthly_frame(RETURN_EVENT_SUMMARY_FILENAME)
+    sales_cohort_orders_frame = _load_monthly_frame(SALES_COHORT_ORDER_DETAIL_FILENAME)
+    sales_cohort_summary_frame = _load_monthly_frame(SALES_COHORT_SUMMARY_FILENAME)
+    legacy_summary_frame = _load_monthly_frame(MONTHLY_SUMMARY_FILENAME)
 
     if not all(monthly_flags.values()):
         _show_monthly_sync_help()
         st.caption("Monthly outputs missing: " + ", ".join(sorted(name for name, exists in monthly_flags.items() if not exists)))
         return
 
+    summary_frame = sales_cohort_summary_frame if not sales_cohort_summary_frame.empty else legacy_summary_frame
     st.caption(
         f"date_from: {_safe_text((run_summary or {}).get('date_from'))} | "
         f"date_to: {_safe_text((run_summary or {}).get('date_to'))} | "
         f"last sync time: {_safe_text((run_summary or {}).get('calculated_at') or (run_summary or {}).get('generated_at'))} | "
-        f"order rows: {_safe_int((run_summary or {}).get('order_rows'))} | "
-        f"return rows: {_safe_int((run_summary or {}).get('return_rows'))} | "
+        f"order rows: {_safe_int((run_summary or {}).get('sales_cohort_order_rows') or (run_summary or {}).get('order_rows'))} | "
+        f"return event rows: {_safe_int((run_summary or {}).get('return_event_rows') or (run_summary or {}).get('return_rows'))} | "
         f"summary rows: {_safe_int((run_summary or {}).get('summary_rows'))}"
     )
     st.caption(
@@ -536,90 +705,58 @@ def _render_monthly_control_tower() -> None:
         f"join cache hits: {_safe_int((run_summary or {}).get('join_cache', {}).get('cache_hit_count'))} | "
         f"live join lookups: {_safe_int((run_summary or {}).get('join_cache', {}).get('live_join_lookups_attempted'))}"
     )
-    _render_monthly_sync_diagnostics(run_summary)
     st.info("P&L status = disabled / Reports API blocked | COGS status = pending/manual | Google demand status = pending/API/cache later")
     st.code(".\\run_flipkart_api_monthly_sync_large.ps1", language="powershell")
 
-    _render_monthly_status_cards(run_summary, summary_frame)
+    tab_return_event, tab_sales_cohort, tab_diagnostics = st.tabs([
+        "Return Event Intelligence",
+        "Sales Cohort Return Rate",
+        "Completeness Diagnostics",
+    ])
 
-    fsn_search = st.text_input("FSN search", key="api_monthly_fsn_search")
-    sku_search = st.text_input("SKU search", key="api_monthly_sku_search")
-    title_search = st.text_input("Product title search", key="api_monthly_title_search")
+    with tab_return_event:
+        _render_return_event_intelligence(run_summary, return_event_summary_frame, return_event_detail_frame)
 
-    customer_risk_options = sorted({ _safe_text(value) for value in (summary_frame.get("customer_return_risk_level") if "customer_return_risk_level" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
-    courier_risk_options = sorted({ _safe_text(value) for value in (summary_frame.get("courier_return_risk_level") if "courier_return_risk_level" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
-    action_options = sorted({ _safe_text(value) for value in (summary_frame.get("suggested_action") if "suggested_action" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
-    denominator_options = sorted({ _safe_text(value) for value in (summary_frame.get("denominator_status") if "denominator_status" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
+    with tab_sales_cohort:
+        _render_sales_cohort_return_rate(run_summary, sales_cohort_summary_frame, sales_cohort_orders_frame)
+        st.subheader("Legacy Combined Summary")
+        if summary_frame.empty:
+            st.info("No combined summary rows are available.")
+        else:
+            display_columns = [
+                "view_type",
+                "fsn",
+                "sku",
+                "product_title",
+                "customer_return_rate",
+                "courier_return_rate",
+                "total_return_rate",
+                "denominator_status",
+                "suggested_action",
+                "action_reason",
+            ]
+            existing_columns = [column for column in display_columns if column in summary_frame.columns]
+            st.dataframe(
+                _display_monthly_rate_frame(
+                    _prepare_display_frame(summary_frame[existing_columns], string_columns=existing_columns)
+                ),
+                use_container_width=True,
+            )
 
-    customer_risk_filter = st.multiselect("Customer return risk filter", customer_risk_options, default=customer_risk_options, key="api_monthly_customer_risk_filter") if customer_risk_options else []
-    courier_risk_filter = st.multiselect("Courier return risk filter", courier_risk_options, default=courier_risk_options, key="api_monthly_courier_risk_filter") if courier_risk_options else []
-    suggested_action_filter = st.multiselect("Suggested action filter", action_options, default=action_options, key="api_monthly_suggested_action_filter") if action_options else []
-    denominator_status_filter = st.multiselect("Denominator status filter", denominator_options, default=denominator_options, key="api_monthly_denominator_status_filter") if denominator_options else []
-
-    filtered_summary = _apply_monthly_summary_filters(
-        summary_frame,
-        fsn_search=fsn_search,
-        sku_search=sku_search,
-        title_search=title_search,
-        customer_risk_filter=customer_risk_filter,
-        courier_risk_filter=courier_risk_filter,
-        suggested_action_filter=suggested_action_filter,
-        denominator_status_filter=denominator_status_filter,
-    )
-
-    st.subheader("FSN/SKU Monthly Summary")
-    if filtered_summary.empty:
-        st.info("No summary rows match the current filters.")
-    else:
-        summary_columns = [
-            "fsn",
-            "sku",
-            "product_title",
-            "ordered_qty",
-            "delivered_or_fulfilled_qty",
-            "customer_return_qty",
-            "courier_return_qty",
-            "customer_return_rate",
-            "courier_return_rate",
-            "total_return_rate",
-            "customer_return_risk_level",
-            "courier_return_risk_level",
-            "total_return_pressure_level",
-            "cogs_status",
-            "google_demand_status",
-            "pnl_status",
-            "suggested_action",
-            "action_reason",
-            "top_customer_return_reason",
-            "top_courier_return_reason",
-            "comments_count",
-        ]
-        existing_summary_columns = [column for column in summary_columns if column in filtered_summary.columns]
-        st.dataframe(
-            _display_monthly_rate_frame(
-                _prepare_display_frame(
-                    filtered_summary[existing_summary_columns],
-                    string_columns=[
-                        "fsn",
-                        "sku",
-                        "product_title",
-                        "customer_return_risk_level",
-                        "courier_return_risk_level",
-                        "total_return_pressure_level",
-                        "cogs_status",
-                        "google_demand_status",
-                        "pnl_status",
-                        "suggested_action",
-                        "action_reason",
-                        "top_customer_return_reason",
-                        "top_courier_return_reason",
-                    ],
-                )
-            ),
-            use_container_width=True,
+    with tab_diagnostics:
+        _render_monthly_sync_diagnostics(run_summary)
+        if run_summary and run_summary.get("semantic_warning"):
+            st.warning(_safe_text(run_summary.get("semantic_warning")))
+        st.subheader("File Coverage")
+        st.json(
+            {
+                "return_event_detail": _bool_text((monthly_flags or {}).get(RETURN_EVENT_DETAIL_FILENAME)),
+                "return_event_summary": _bool_text((monthly_flags or {}).get(RETURN_EVENT_SUMMARY_FILENAME)),
+                "sales_cohort_order_detail": _bool_text((monthly_flags or {}).get(SALES_COHORT_ORDER_DETAIL_FILENAME)),
+                "sales_cohort_summary": _bool_text((monthly_flags or {}).get(SALES_COHORT_SUMMARY_FILENAME)),
+                "combined_summary": _bool_text((monthly_flags or {}).get(MONTHLY_SUMMARY_FILENAME)),
+            }
         )
-
-    _render_monthly_drilldown(filtered_summary if not filtered_summary.empty else summary_frame, orders_frame, returns_frame)
 
 
 def _render_missing_output_help_if_needed() -> None:

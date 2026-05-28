@@ -18,6 +18,10 @@ from .db import utc_now
 
 MONTHLY_ORDERS_DETAIL_FILENAME = "api_monthly_orders_detail.csv"
 MONTHLY_RETURNS_DETAIL_FILENAME = "api_monthly_returns_detail.csv"
+RETURN_EVENT_DETAIL_FILENAME = "api_return_event_detail.csv"
+RETURN_EVENT_SUMMARY_FILENAME = "api_return_event_fsn_sku_summary.csv"
+SALES_COHORT_ORDER_DETAIL_FILENAME = "api_sales_cohort_order_detail.csv"
+SALES_COHORT_SUMMARY_FILENAME = "api_sales_cohort_fsn_sku_summary.csv"
 MONTHLY_SUMMARY_FILENAME = "api_monthly_fsn_sku_summary.csv"
 MONTHLY_SUMMARY_JSON_FILENAME = "api_monthly_fsn_sku_summary.json"
 MONTHLY_RUN_SUMMARY_JSON_FILENAME = "api_monthly_sync_run_summary.json"
@@ -81,13 +85,33 @@ JOIN_CACHE_COLUMNS = [
     "join_status",
 ]
 
-SUMMARY_COLUMNS = [
+RETURN_EVENT_SUMMARY_COLUMNS = [
+    "fsn",
+    "sku",
+    "product_title",
+    "customer_return_count",
+    "courier_return_count",
+    "total_return_count",
+    "comments_count",
+    "top_customer_return_reason",
+    "top_customer_return_sub_reason",
+    "top_courier_return_reason",
+    "top_courier_return_sub_reason",
+    "sample_comment_available",
+    "return_event_status",
+    "denominator_status",
+    "date_from",
+    "date_to",
+    "calculated_at",
+]
+
+SALES_COHORT_SUMMARY_COLUMNS = [
     "fsn",
     "sku",
     "product_title",
     "listing_id",
-    "ordered_qty",
     "order_item_count",
+    "ordered_qty",
     "delivered_or_fulfilled_qty",
     "cancelled_qty",
     "customer_return_qty",
@@ -104,6 +128,49 @@ SUMMARY_COLUMNS = [
     "top_courier_return_sub_reason",
     "comments_count",
     "sample_comment_available",
+    "cohort_status",
+    "denominator_status",
+    "customer_return_risk_level",
+    "courier_return_risk_level",
+    "total_return_pressure_level",
+    "cogs_status",
+    "google_demand_status",
+    "pnl_status",
+    "suggested_action",
+    "action_reason",
+    "date_from",
+    "date_to",
+    "calculated_at",
+]
+
+SUMMARY_COLUMNS = [
+    "view_type",
+    "rate_semantics",
+    "denominator_basis",
+    "fsn",
+    "sku",
+    "product_title",
+    "listing_id",
+    "order_item_count",
+    "ordered_qty",
+    "delivered_or_fulfilled_qty",
+    "cancelled_qty",
+    "customer_return_qty",
+    "courier_return_qty",
+    "total_return_qty",
+    "customer_return_rate",
+    "courier_return_rate",
+    "total_return_rate",
+    "customer_return_count",
+    "courier_return_count",
+    "top_customer_return_reason",
+    "top_customer_return_sub_reason",
+    "top_courier_return_reason",
+    "top_courier_return_sub_reason",
+    "comments_count",
+    "sample_comment_available",
+    "return_event_status",
+    "cohort_status",
     "denominator_status",
     "customer_return_risk_level",
     "courier_return_risk_level",
@@ -359,6 +426,9 @@ def _pagination_stop_reason(diagnostics: dict[str, Any], warnings: list[str] | N
     stopped_because = _safe_text(diagnostics.get("stopped_because")).strip().upper()
     if stopped_because:
         return stopped_because
+    safe_error = _safe_text(diagnostics.get("last_safe_error")).lower()
+    if "request cap reached for this run" in safe_error:
+        return "STOPPED_AT_REQUEST_BUDGET"
     if _safe_bool(diagnostics.get("cap_reached")):
         return "STOPPED_AT_PAGE_CAP"
     if _safe_bool(diagnostics.get("fetch_complete")):
@@ -367,7 +437,9 @@ def _pagination_stop_reason(diagnostics: dict[str, Any], warnings: list[str] | N
         return "NEXT_URL_MISSING_WHILE_HAS_MORE"
     if _safe_int(diagnostics.get("rows_fetched")) == 0:
         return "EMPTY_FIRST_PAGE"
-    if warnings and any("unavailable for read-only monthly sync" in _safe_text(warning).lower() for warning in warnings):
+    if warnings and any("request cap reached for this run" in _safe_text(warning).lower() for warning in warnings):
+        return "STOPPED_AT_REQUEST_BUDGET"
+    if warnings and any("partial fetch" in _safe_text(warning).lower() for warning in warnings):
         return "API_ERROR_AFTER_PARTIAL_FETCH"
     return "UNKNOWN_STOP_REASON"
 
@@ -494,6 +566,7 @@ def _read_only_paginated_fetch(
         "last_http_status": None,
         "last_safe_error": "",
         "stopped_because": "",
+        "last_request_was_next_url": False,
     }
     next_url: str | None = None
     next_token: str = ""
@@ -522,6 +595,7 @@ def _read_only_paginated_fetch(
             else:
                 stop_reason = "UNKNOWN_STOP_REASON"
                 break
+        diagnostics["last_request_was_next_url"] = last_request_was_next_url
 
         payload = result.get("data")
         diagnostics["last_http_status"] = result.get("http_status")
@@ -533,13 +607,16 @@ def _read_only_paginated_fetch(
             page_records = _flatten_return_records(payload)
 
         if result.get("status") != "READY" and not page_records:
+            safe_error = diagnostics["last_safe_error"].lower()
             if diagnostics["pages_fetched"] == 0 and not rows:
                 stop_reason = "EMPTY_FIRST_PAGE"
+            elif "request cap reached for this run" in safe_error:
+                stop_reason = "STOPPED_AT_REQUEST_BUDGET"
             elif last_request_was_next_url:
                 stop_reason = "NEXT_URL_FAILED"
             else:
                 stop_reason = "API_ERROR_AFTER_PARTIAL_FETCH"
-            warnings.append(f"{source_label} was unavailable for read-only monthly sync.")
+            warnings.append(f"{source_label} fetch ended before completion in read-only monthly sync.")
             break
 
         diagnostics["pages_fetched"] += 1
@@ -563,6 +640,8 @@ def _read_only_paginated_fetch(
                 stop_reason = "EMPTY_FIRST_PAGE"
             else:
                 stop_reason = "COMPLETE_NO_MORE_PAGES" if not pagination["has_more"] else "UNKNOWN_STOP_REASON"
+                if not pagination["has_more"]:
+                    diagnostics["fetch_complete"] = True
             break
 
         if page_number >= max(1, max_pages):
@@ -925,25 +1004,117 @@ def _action_text(
     return "Prepare for Ads", "Return risk is low, but scale decisions remain gated until COGS and Google demand are available."
 
 
-def build_monthly_fsn_sku_summary(orders_df: pd.DataFrame, returns_df: pd.DataFrame, date_from: str | None, date_to: str | None) -> pd.DataFrame:
-    if returns_df.empty and orders_df.empty:
-        return pd.DataFrame(columns=SUMMARY_COLUMNS)
+def _group_orders_by_key(orders_df: pd.DataFrame) -> dict[tuple[str, str, str, str], list[dict[str, Any]]]:
+    grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for row in orders_df.to_dict("records") if not orders_df.empty else []:
+        grouped.setdefault(_group_key(row), []).append(row)
+    return grouped
 
-    joined_return_rows = returns_df.to_dict("records") if not returns_df.empty else []
-    order_rows = orders_df.to_dict("records") if not orders_df.empty else []
 
-    grouped_orders: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
-    grouped_returns: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+def _group_returns_by_key(returns_df: pd.DataFrame) -> dict[tuple[str, str, str, str], list[dict[str, Any]]]:
+    grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for row in returns_df.to_dict("records") if not returns_df.empty else []:
+        grouped.setdefault(_group_key(row), []).append(row)
+    return grouped
 
-    for row in order_rows:
-        grouped_orders.setdefault(_group_key(row), []).append(row)
-    for row in joined_return_rows:
-        grouped_returns.setdefault(_group_key(row), []).append(row)
 
-    all_keys = sorted(set(grouped_orders) | set(grouped_returns))
+def _return_event_summary_frame(returns_df: pd.DataFrame, date_from: str | None, date_to: str | None) -> pd.DataFrame:
+    if returns_df.empty:
+        return pd.DataFrame(columns=RETURN_EVENT_SUMMARY_COLUMNS)
+
+    grouped_returns = _group_returns_by_key(returns_df)
     calculated_at = utc_now()
     summary_rows: list[dict[str, Any]] = []
 
+    for key in sorted(grouped_returns):
+        return_group = grouped_returns[key]
+        customer_rows = [row for row in return_group if _safe_text(row.get("return_source")) == "customer_return"]
+        courier_rows = [row for row in return_group if _safe_text(row.get("return_source")) == "courier_return"]
+        comments_count = sum(1 for row in return_group if bool(row.get("comments_present")))
+        summary_rows.append(
+            {
+                "fsn": key[0],
+                "sku": key[1],
+                "product_title": key[2] or _top_value(return_group, "product_title"),
+                "customer_return_count": len(customer_rows),
+                "courier_return_count": len(courier_rows),
+                "total_return_count": len(return_group),
+                "comments_count": comments_count,
+                "top_customer_return_reason": _top_value(customer_rows, "return_reason"),
+                "top_customer_return_sub_reason": _top_value(customer_rows, "return_sub_reason"),
+                "top_courier_return_reason": _top_value(courier_rows, "return_reason"),
+                "top_courier_return_sub_reason": _top_value(courier_rows, "return_sub_reason"),
+                "sample_comment_available": any(bool(row.get("comments_present")) for row in return_group),
+                "return_event_status": "READY",
+                "denominator_status": "NOT_APPLICABLE_RETURN_EVENT_VIEW",
+                "date_from": date_from or "",
+                "date_to": date_to or "",
+                "calculated_at": calculated_at,
+            }
+        )
+
+    frame = pd.DataFrame(summary_rows)
+    if frame.empty:
+        return pd.DataFrame(columns=RETURN_EVENT_SUMMARY_COLUMNS)
+    for column in RETURN_EVENT_SUMMARY_COLUMNS:
+        if column not in frame.columns:
+            frame[column] = ""
+    return frame[RETURN_EVENT_SUMMARY_COLUMNS].copy()
+
+
+def _sales_cohort_detail_frame(orders_df: pd.DataFrame, returns_df: pd.DataFrame) -> pd.DataFrame:
+    if orders_df.empty:
+        return pd.DataFrame(columns=list(ORDER_DETAIL_COLUMNS) + ["customer_return_count", "courier_return_count", "total_return_count", "return_join_status"])
+
+    return_lookup: dict[str, dict[str, int]] = {}
+    if not returns_df.empty and "order_item_id" in returns_df.columns:
+        for order_item_id, group in returns_df.groupby(returns_df["order_item_id"].fillna("").astype(str)):
+            if not order_item_id:
+                continue
+            customer_count = int((group["return_source"].fillna("").astype(str) == "customer_return").sum()) if "return_source" in group.columns else 0
+            courier_count = int((group["return_source"].fillna("").astype(str) == "courier_return").sum()) if "return_source" in group.columns else 0
+            return_lookup[order_item_id] = {
+                "customer_return_count": customer_count,
+                "courier_return_count": courier_count,
+                "total_return_count": customer_count + courier_count,
+            }
+
+    detail_rows: list[dict[str, Any]] = []
+    for row in orders_df.to_dict("records"):
+        order_item_id = _safe_text(row.get("order_item_id"))
+        attached = return_lookup.get(order_item_id, {})
+        detail_rows.append(
+            {
+                **{column: row.get(column, "") for column in ORDER_DETAIL_COLUMNS},
+                "customer_return_count": attached.get("customer_return_count", 0),
+                "courier_return_count": attached.get("courier_return_count", 0),
+                "total_return_count": attached.get("total_return_count", 0),
+                "return_join_status": "RETURN_ATTACHED" if attached else "NO_RETURN_ATTACHED",
+            }
+        )
+
+    frame = pd.DataFrame(detail_rows)
+    for column in list(ORDER_DETAIL_COLUMNS) + ["customer_return_count", "courier_return_count", "total_return_count", "return_join_status"]:
+        if column not in frame.columns:
+            frame[column] = ""
+    return frame[list(ORDER_DETAIL_COLUMNS) + ["customer_return_count", "courier_return_count", "total_return_count", "return_join_status"]].copy()
+
+
+def _sales_cohort_summary_frame(
+    orders_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    date_from: str | None,
+    date_to: str | None,
+) -> pd.DataFrame:
+    if returns_df.empty and orders_df.empty:
+        return pd.DataFrame(columns=SALES_COHORT_SUMMARY_COLUMNS)
+
+    grouped_orders = _group_orders_by_key(orders_df)
+    grouped_returns = _group_returns_by_key(returns_df)
+    calculated_at = utc_now()
+    summary_rows: list[dict[str, Any]] = []
+
+    all_keys = sorted(set(grouped_orders) | set(grouped_returns))
     for key in all_keys:
         order_group = grouped_orders.get(key, [])
         return_group = grouped_returns.get(key, [])
@@ -951,7 +1122,8 @@ def build_monthly_fsn_sku_summary(orders_df: pd.DataFrame, returns_df: pd.DataFr
         courier_rows = [row for row in return_group if _safe_text(row.get("return_source")) == "courier_return"]
 
         ordered_qty = round(sum(_row_quantity(row) for row in order_group), 3)
-        order_item_count = len({ _safe_text(row.get("order_item_id")) for row in order_group if _safe_text(row.get("order_item_id")) })
+        order_item_ids = {_safe_text(row.get("order_item_id")) for row in order_group if _safe_text(row.get("order_item_id"))}
+        order_item_count = len(order_item_ids)
         delivered_or_fulfilled_qty = round(sum(_row_quantity(row) for row in order_group if _is_delivered_or_fulfilled(row)), 3)
         cancelled_qty = round(sum(_row_quantity(row) for row in order_group if _is_cancelled(row)), 3)
         unknown_qty = max(ordered_qty - delivered_or_fulfilled_qty - cancelled_qty, 0.0)
@@ -967,21 +1139,18 @@ def build_monthly_fsn_sku_summary(orders_df: pd.DataFrame, returns_df: pd.DataFr
             denominator_status = "PARTIAL_DENOMINATOR"
         else:
             denominator_qty = max(ordered_qty - cancelled_qty, 0.0)
-            if denominator_qty > 0:
-                denominator_status = "PARTIAL_DENOMINATOR"
-            else:
-                denominator_status = "MISSING_DENOMINATOR"
+            denominator_status = "PARTIAL_DENOMINATOR" if denominator_qty > 0 else "MISSING_DENOMINATOR"
 
         customer_return_count = len(customer_rows)
         courier_return_count = len(courier_rows)
-        total_return_qty = customer_return_count + courier_return_count
+        total_return_count = len(return_group)
         customer_return_qty = customer_return_count
         courier_return_qty = courier_return_count
-
-        customer_return_rate = round(customer_return_qty / denominator_qty, 6) if denominator_qty and denominator_status != "MISSING_DENOMINATOR" else None
-        courier_return_rate = round(courier_return_qty / denominator_qty, 6) if denominator_qty and denominator_status != "MISSING_DENOMINATOR" else None
-        total_return_rate = round(total_return_qty / denominator_qty, 6) if denominator_qty and denominator_status != "MISSING_DENOMINATOR" else None
-
+        total_return_qty = total_return_count
+        rates_ready = denominator_status == "READY" and denominator_qty > 0
+        customer_return_rate = round(customer_return_qty / denominator_qty, 6) if rates_ready else None
+        courier_return_rate = round(courier_return_qty / denominator_qty, 6) if rates_ready else None
+        total_return_rate = round(total_return_qty / denominator_qty, 6) if rates_ready else None
         customer_risk = _risk_level_customer(customer_return_rate)
         courier_risk = _risk_level_courier(courier_return_rate)
         pressure = _pressure_level(total_return_rate)
@@ -995,8 +1164,8 @@ def build_monthly_fsn_sku_summary(orders_df: pd.DataFrame, returns_df: pd.DataFr
                 "sku": key[1],
                 "product_title": key[2] or _top_value(order_group, "product_title") or _top_value(return_group, "product_title"),
                 "listing_id": key[3] or _top_value(order_group, "listing_id") or _top_value(return_group, "listing_id"),
-                "ordered_qty": ordered_qty,
                 "order_item_count": order_item_count,
+                "ordered_qty": ordered_qty,
                 "delivered_or_fulfilled_qty": delivered_or_fulfilled_qty,
                 "cancelled_qty": cancelled_qty,
                 "customer_return_qty": customer_return_qty,
@@ -1013,6 +1182,7 @@ def build_monthly_fsn_sku_summary(orders_df: pd.DataFrame, returns_df: pd.DataFr
                 "top_courier_return_sub_reason": _top_value(courier_rows, "return_sub_reason"),
                 "comments_count": sum(1 for row in return_group if bool(row.get("comments_present"))),
                 "sample_comment_available": any(bool(row.get("comments_present")) for row in return_group),
+                "cohort_status": denominator_status,
                 "denominator_status": denominator_status,
                 "customer_return_risk_level": customer_risk,
                 "courier_return_risk_level": courier_risk,
@@ -1030,11 +1200,82 @@ def build_monthly_fsn_sku_summary(orders_df: pd.DataFrame, returns_df: pd.DataFr
 
     frame = pd.DataFrame(summary_rows)
     if frame.empty:
-        return pd.DataFrame(columns=SUMMARY_COLUMNS)
-    for column in SUMMARY_COLUMNS:
+        return pd.DataFrame(columns=SALES_COHORT_SUMMARY_COLUMNS)
+    for column in SALES_COHORT_SUMMARY_COLUMNS:
         if column not in frame.columns:
             frame[column] = ""
-    return frame[SUMMARY_COLUMNS].copy()
+    return frame[SALES_COHORT_SUMMARY_COLUMNS].copy()
+
+
+def _augment_return_event_summary(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return pd.DataFrame(columns=SUMMARY_COLUMNS)
+    augmented = frame.copy()
+    augmented["view_type"] = "RETURN_EVENT"
+    augmented["rate_semantics"] = "RETURN_EVENT_COUNTS_ONLY"
+    augmented["denominator_basis"] = "NOT_APPLICABLE"
+    for column in (
+        "listing_id",
+        "order_item_count",
+        "ordered_qty",
+        "delivered_or_fulfilled_qty",
+        "cancelled_qty",
+        "customer_return_qty",
+        "courier_return_qty",
+        "total_return_qty",
+        "customer_return_rate",
+        "courier_return_rate",
+        "total_return_rate",
+        "customer_return_risk_level",
+        "courier_return_risk_level",
+        "total_return_pressure_level",
+        "cogs_status",
+        "google_demand_status",
+        "pnl_status",
+        "suggested_action",
+        "action_reason",
+        "cohort_status",
+    ):
+        if column not in augmented.columns:
+            augmented[column] = ""
+    return augmented
+
+
+def _augment_sales_cohort_summary(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return pd.DataFrame(columns=SUMMARY_COLUMNS)
+    augmented = frame.copy()
+    augmented["view_type"] = "SALES_COHORT"
+    augmented["rate_semantics"] = "TRUE_COHORT_RATE_WHERE_DENOMINATOR_READY"
+    augmented["denominator_basis"] = "ORDER_DATE_ORDER_ITEMS"
+    if "cohort_status" not in augmented.columns:
+        augmented["cohort_status"] = augmented.get("denominator_status", "")
+    return augmented
+
+
+def build_monthly_summary_frames(
+    orders_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    date_from: str | None,
+    date_to: str | None,
+) -> dict[str, pd.DataFrame]:
+    return_event_summary = _return_event_summary_frame(returns_df, date_from, date_to)
+    sales_cohort_summary = _sales_cohort_summary_frame(orders_df, returns_df, date_from, date_to)
+    combined = pd.concat(
+        [_augment_return_event_summary(return_event_summary), _augment_sales_cohort_summary(sales_cohort_summary)],
+        ignore_index=True,
+        sort=False,
+    )
+    if combined.empty:
+        combined = pd.DataFrame(columns=SUMMARY_COLUMNS)
+    for column in SUMMARY_COLUMNS:
+        if column not in combined.columns:
+            combined[column] = ""
+    return {
+        "return_event_summary": return_event_summary,
+        "sales_cohort_summary": sales_cohort_summary,
+        "combined_summary": combined[SUMMARY_COLUMNS].copy(),
+    }
 
 
 def _read_csv_frame(path: Path, columns: list[str]) -> pd.DataFrame:
@@ -1120,12 +1361,15 @@ def _count_summary_rows_with_denominator_status(summary_rows: list[dict[str, Any
     return sum(1 for row in summary_rows if _safe_text(row.get("denominator_status")).strip().upper() == target_status)
 
 
-def _summary_json_from_frame(
-    summary_frame: pd.DataFrame,
+def _summary_json_from_frames(
+    return_event_summary_frame: pd.DataFrame,
+    sales_cohort_summary_frame: pd.DataFrame,
+    combined_summary_frame: pd.DataFrame,
     date_from: str | None,
     date_to: str | None,
-    orders_rows: int,
-    returns_rows: int,
+    return_event_rows: int,
+    sales_cohort_order_rows: int,
+    return_rows: int,
     customer_return_rows: int,
     courier_return_rows: int,
     joined_rows: int,
@@ -1136,40 +1380,48 @@ def _summary_json_from_frame(
     completeness_status: str,
     safety_caps: dict[str, Any],
 ) -> dict[str, Any]:
-    if summary_frame.empty:
+    if combined_summary_frame.empty:
         summary_rows = []
     else:
-        summary_rows = summary_frame.to_dict("records")
+        summary_rows = combined_summary_frame.to_dict("records")
+
+    return_event_summary_rows = [] if return_event_summary_frame.empty else return_event_summary_frame.to_dict("records")
+    sales_summary_rows = [] if sales_cohort_summary_frame.empty else sales_cohort_summary_frame.to_dict("records")
 
     customer_rate_populated = sum(
         1
-        for row in summary_rows
+        for row in sales_summary_rows
         if _safe_float(row.get("customer_return_rate")) is not None
         and _safe_text(row.get("denominator_status")).strip().upper() != "MISSING_DENOMINATOR"
     )
     courier_rate_populated = sum(
         1
-        for row in summary_rows
+        for row in sales_summary_rows
         if _safe_float(row.get("courier_return_rate")) is not None
         and _safe_text(row.get("denominator_status")).strip().upper() != "MISSING_DENOMINATOR"
     )
-    ready_denominator_rows = _count_summary_rows_with_denominator_status(summary_rows, "READY")
-    partial_denominator_rows = _count_summary_rows_with_denominator_status(summary_rows, "PARTIAL_DENOMINATOR")
-    missing_denominator_rows = _count_summary_rows_with_denominator_status(summary_rows, "MISSING_DENOMINATOR")
-    denominator_status_distribution = _denominator_status_distribution(summary_rows)
-    cogs_pending_count = sum(1 for row in summary_rows if _safe_text(row.get("cogs_status")).upper() == "COGS_PENDING")
-    google_demand_pending_count = sum(1 for row in summary_rows if _safe_text(row.get("google_demand_status")).upper() == "GOOGLE_DEMAND_PENDING")
-    pnl_unavailable_count = sum(1 for row in summary_rows if _safe_text(row.get("pnl_status")).upper() == "PNL_UNAVAILABLE_REPORTS_API_BLOCKED")
+    ready_denominator_rows = _count_summary_rows_with_denominator_status(sales_summary_rows, "READY")
+    partial_denominator_rows = _count_summary_rows_with_denominator_status(sales_summary_rows, "PARTIAL_DENOMINATOR")
+    missing_denominator_rows = _count_summary_rows_with_denominator_status(sales_summary_rows, "MISSING_DENOMINATOR")
+    denominator_status_distribution = _denominator_status_distribution(sales_summary_rows)
+    cogs_pending_count = sum(1 for row in sales_summary_rows if _safe_text(row.get("cogs_status")).upper() == "COGS_PENDING")
+    google_demand_pending_count = sum(1 for row in sales_summary_rows if _safe_text(row.get("google_demand_status")).upper() == "GOOGLE_DEMAND_PENDING")
+    pnl_unavailable_count = sum(1 for row in sales_summary_rows if _safe_text(row.get("pnl_status")).upper() == "PNL_UNAVAILABLE_REPORTS_API_BLOCKED")
+    return_event_comments_count = sum(_safe_int(row.get("comments_count")) for row in return_event_summary_rows)
     payload = {
         "status": "SUCCESS_WITH_WARNINGS" if warnings else "SUCCESS",
         "date_from": date_from or "",
         "date_to": date_to or "",
-        "order_rows": orders_rows,
-        "return_rows": returns_rows,
+        "order_rows": sales_cohort_order_rows,
+        "return_rows": return_rows,
         "customer_return_rows": customer_return_rows,
         "courier_return_rows": courier_return_rows,
         "joined_return_rows": joined_rows,
         "summary_rows": len(summary_rows),
+        "return_event_rows": return_event_rows,
+        "return_event_summary_rows": len(return_event_summary_rows),
+        "sales_cohort_order_rows": sales_cohort_order_rows,
+        "sales_cohort_summary_rows": len(sales_summary_rows),
         "customer_return_rate_populated_count": customer_rate_populated,
         "courier_return_rate_populated_count": courier_rate_populated,
         "ready_denominator_summary_rows": ready_denominator_rows,
@@ -1184,6 +1436,19 @@ def _summary_json_from_frame(
         "output_paths": output_paths,
         "pagination_diagnostics": pagination_diagnostics,
         "join_diagnostics": join_diagnostics,
+        "return_event_view": {
+            "rows": return_event_rows,
+            "summary_rows": len(return_event_summary_rows),
+            "comments_count": return_event_comments_count,
+            "customer_return_rows": customer_return_rows,
+            "courier_return_rows": courier_return_rows,
+        },
+        "sales_cohort_view": {
+            "order_rows": sales_cohort_order_rows,
+            "summary_rows": len(sales_summary_rows),
+            "customer_return_rate_populated_count": customer_rate_populated,
+            "courier_return_rate_populated_count": courier_rate_populated,
+        },
         "order_pagination_stop_reason": _safe_text(pagination_diagnostics.get("order_pagination_stop_reason")),
         "customer_return_pagination_stop_reason": _safe_text(pagination_diagnostics.get("customer_return_pagination_stop_reason")),
         "courier_return_pagination_stop_reason": _safe_text(pagination_diagnostics.get("courier_return_pagination_stop_reason")),
@@ -1198,8 +1463,9 @@ def _summary_json_from_frame(
         "distinct_order_item_join_required": _safe_int(join_diagnostics.get("distinct_order_item_join_required")),
         "distinct_order_item_join_completed": _safe_int(join_diagnostics.get("distinct_order_item_join_completed")),
         "completeness_status": completeness_status,
+        "semantic_warning": "Return Event View and Sales Cohort View answer different business questions.",
         "denominator_metrics": {
-            "summary_rows": len(summary_rows),
+            "summary_rows": len(sales_summary_rows),
             "ready_denominator_summary_rows": ready_denominator_rows,
             "partial_denominator_summary_rows": partial_denominator_rows,
             "missing_denominator_summary_rows": missing_denominator_rows,
@@ -1302,20 +1568,37 @@ def run_monthly_sync_pipeline(
         returns_df = returns_df[RETURN_DETAIL_COLUMNS].copy()
 
     joined_returns_df, join_diagnostics = join_returns_to_orders(orders_df, returns_df, max_join_lookups=max_join_lookups)
-    summary_df = build_monthly_fsn_sku_summary(orders_df, joined_returns_df, date_from, date_to)
+    sales_cohort_detail_df = _sales_cohort_detail_frame(orders_df, joined_returns_df)
+    summary_frames = build_monthly_summary_frames(orders_df, joined_returns_df, date_from, date_to)
+    return_event_summary_df = summary_frames["return_event_summary"]
+    sales_cohort_summary_df = summary_frames["sales_cohort_summary"]
+    summary_df = summary_frames["combined_summary"]
     join_cache_frame = _read_join_cache_frame()
 
     orders_path = config.output_dir / MONTHLY_ORDERS_DETAIL_FILENAME
     returns_path = config.output_dir / MONTHLY_RETURNS_DETAIL_FILENAME
+    return_event_detail_path = config.output_dir / RETURN_EVENT_DETAIL_FILENAME
+    return_event_summary_path = config.output_dir / RETURN_EVENT_SUMMARY_FILENAME
+    sales_cohort_orders_path = config.output_dir / SALES_COHORT_ORDER_DETAIL_FILENAME
+    sales_cohort_summary_path = config.output_dir / SALES_COHORT_SUMMARY_FILENAME
     summary_path = config.output_dir / MONTHLY_SUMMARY_FILENAME
     summary_json_path = config.output_dir / MONTHLY_SUMMARY_JSON_FILENAME
     run_summary_path = config.output_dir / MONTHLY_RUN_SUMMARY_JSON_FILENAME
 
     _write_csv(orders_df.to_dict("records"), orders_path, ORDER_DETAIL_COLUMNS)
     _write_csv(returns_df.to_dict("records"), returns_path, RETURN_DETAIL_COLUMNS)
+    _write_csv(joined_returns_df.to_dict("records"), return_event_detail_path, RETURN_DETAIL_COLUMNS)
+    _write_csv(return_event_summary_df.to_dict("records"), return_event_summary_path, RETURN_EVENT_SUMMARY_COLUMNS)
+    _write_csv(
+        sales_cohort_detail_df.to_dict("records"),
+        sales_cohort_orders_path,
+        list(ORDER_DETAIL_COLUMNS) + ["customer_return_count", "courier_return_count", "total_return_count", "return_join_status"],
+    )
+    _write_csv(sales_cohort_summary_df.to_dict("records"), sales_cohort_summary_path, SALES_COHORT_SUMMARY_COLUMNS)
     _write_csv(summary_df.to_dict("records"), summary_path, SUMMARY_COLUMNS)
 
-    joined_return_rows = int(len(joined_returns_df.index))
+    return_event_rows = int(len(joined_returns_df.index))
+    sales_cohort_order_rows = int(len(sales_cohort_detail_df.index))
     warnings: list[str] = []
     warnings.extend(order_warnings)
     warnings.extend(customer_warnings)
@@ -1375,19 +1658,25 @@ def run_monthly_sync_pipeline(
         "live_join_success_count": _safe_int(join_diagnostics.get("live_join_success_count")),
     }
 
+    output_paths = {
+        "monthly_orders_detail_csv": str(orders_path),
+        "monthly_returns_detail_csv": str(returns_path),
+        "return_event_detail_csv": str(return_event_detail_path),
+        "return_event_summary_csv": str(return_event_summary_path),
+        "sales_cohort_order_detail_csv": str(sales_cohort_orders_path),
+        "sales_cohort_summary_csv": str(sales_cohort_summary_path),
+        "monthly_summary_csv": str(summary_path),
+        "monthly_summary_json": str(summary_json_path),
+        "monthly_run_summary_json": str(run_summary_path),
+    }
+
     summary_json_payload = {
         "status": "SUCCESS_WITH_WARNINGS" if warnings else "SUCCESS",
         "date_from": date_from or "",
         "date_to": date_to or "",
         "summary_rows": int(len(summary_df.index)),
         "generated_at": utc_now(),
-        "output_paths": {
-            "monthly_orders_detail_csv": str(orders_path),
-            "monthly_returns_detail_csv": str(returns_path),
-            "monthly_summary_csv": str(summary_path),
-            "monthly_summary_json": str(summary_json_path),
-            "monthly_run_summary_json": str(run_summary_path),
-        },
+        "output_paths": output_paths,
         "pagination_diagnostics": pagination_diagnostics,
         "join_diagnostics": join_diagnostics,
         "join_cache": join_cache_payload,
@@ -1396,23 +1685,27 @@ def run_monthly_sync_pipeline(
     }
     _write_json(summary_json_path, summary_json_payload)
 
-    run_summary_payload = _summary_json_from_frame(
+    run_summary_payload = _summary_json_from_frames(
+        return_event_summary_df,
+        sales_cohort_summary_df,
         summary_df,
         date_from,
         date_to,
-        orders_rows=int(len(orders_df.index)),
-        returns_rows=int(len(returns_df.index)),
+        return_event_rows=return_event_rows,
+        sales_cohort_order_rows=sales_cohort_order_rows,
+        return_rows=int(len(returns_df.index)),
         customer_return_rows=customer_return_rows,
         courier_return_rows=courier_return_rows,
-        joined_rows=joined_return_rows,
+        joined_rows=return_event_rows,
         warnings=warnings,
-        output_paths=summary_json_payload["output_paths"],
+        output_paths=output_paths,
         pagination_diagnostics=pagination_diagnostics,
         join_diagnostics=join_diagnostics,
         completeness_status=completeness_status,
         safety_caps=safety_caps,
     )
     run_summary_payload["join_cache"] = join_cache_payload
+    run_summary_payload["output_paths"] = output_paths
     _write_json(run_summary_path, run_summary_payload)
 
     return {
@@ -1424,6 +1717,7 @@ def run_monthly_sync_pipeline(
         "join_diagnostics": join_diagnostics,
         "join_cache": join_cache_payload,
         "safety_caps": safety_caps,
+        "semantic_warning": "Return Event View and Sales Cohort View answer different business questions.",
     }
 
 
@@ -1432,6 +1726,13 @@ def load_monthly_output_frames() -> dict[str, pd.DataFrame]:
     return {
         "orders": _read_csv_frame(config.output_dir / MONTHLY_ORDERS_DETAIL_FILENAME, ORDER_DETAIL_COLUMNS),
         "returns": _read_csv_frame(config.output_dir / MONTHLY_RETURNS_DETAIL_FILENAME, RETURN_DETAIL_COLUMNS),
+        "return_event_detail": _read_csv_frame(config.output_dir / RETURN_EVENT_DETAIL_FILENAME, RETURN_DETAIL_COLUMNS),
+        "return_event_summary": _read_csv_frame(config.output_dir / RETURN_EVENT_SUMMARY_FILENAME, RETURN_EVENT_SUMMARY_COLUMNS),
+        "sales_cohort_orders": _read_csv_frame(
+            config.output_dir / SALES_COHORT_ORDER_DETAIL_FILENAME,
+            list(ORDER_DETAIL_COLUMNS) + ["customer_return_count", "courier_return_count", "total_return_count", "return_join_status"],
+        ),
+        "sales_cohort_summary": _read_csv_frame(config.output_dir / SALES_COHORT_SUMMARY_FILENAME, SALES_COHORT_SUMMARY_COLUMNS),
         "summary": _read_csv_frame(config.output_dir / MONTHLY_SUMMARY_FILENAME, SUMMARY_COLUMNS),
     }
 
