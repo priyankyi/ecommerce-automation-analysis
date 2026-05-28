@@ -1392,9 +1392,30 @@ python -m src.safety.check_repo_safety
 - Latest stop reasons: `order_pagination_stop_reason=NEXT_URL_FAILED`, `customer_return_pagination_stop_reason=STOPPED_AT_REQUEST_BUDGET`, `courier_return_pagination_stop_reason=STOPPED_AT_REQUEST_BUDGET`
 - Latest denominator result: `ready_denominator_summary_rows=40`, `partial_denominator_summary_rows=30`, `missing_denominator_summary_rows=385`, `customer_return_rate_populated_count=70`, `courier_return_rate_populated_count=70`
 - Latest semantic warning: `Return Event View and Sales Cohort View answer different business questions.`
+- Semantic foundation now confirmed:
+  - Return Event View shows return problems raised in the selected date range
+  - Sales Cohort View shows return-rate logic for orders in the selected date range
+- Remaining limitations:
+  - Reports API is blocked, so API P&L remains disabled
+  - Google demand is not joined yet
+  - COGS/manual cost is not joined yet
+  - Some API sync pagination is still partial, so decisions must show sync completeness warnings
+- Next build goal: add internal/manual COGS join to the isolated Flipkart API app
 - Latest verified outputs: `api_return_event_detail.csv`, `api_return_event_fsn_sku_summary.csv`, `api_sales_cohort_order_detail.csv`, `api_sales_cohort_fsn_sku_summary.csv`, `api_monthly_fsn_sku_summary.csv/json`, `api_monthly_sync_run_summary.json`
 - Validation completed: `py_compile=PASS`, `monthly_sync=PASS`, `isolation=PASS`, `safety=PASS`
 - Hard constraints reaffirmed: do not call Reports API, do not use write endpoints, and keep the report dashboard untouched
+
+### API COGS Join Tested - 2026-05-28
+- Latest verified result: `status=API_COGS_JOIN_READY`
+- Latest COGS join result: `rows=806`, `cogs_ready_count=0`, `cogs_pending_count=806`, `cogs_invalid_count=0`, `margin_ready_count=0`
+- Interpretation: the manual COGS join code works, but no COGS matched the monthly summary. Most likely causes are an empty/header-only `manual_cogs.csv`, mismatched SKU/FSN values, a blank or non-numeric `cogs` column, or the user filling the wrong file.
+- Next build goal: create a missing COGS export/fill sheet from `api_monthly_fsn_sku_summary.csv` so the user can fill costs against actual SKU/FSN values.
+- Required flow: `api_monthly_fsn_sku_summary.csv -> generate api_missing_cogs_input_template.csv -> user fills cogs/gst/packaging/handling -> save/copy to data/input/flipkart_api_pnl/manual_cogs.csv -> rerun run_flipkart_api_cogs_join.ps1`
+- Latest verified missing-COGS export result: `status=MISSING_COGS_EXPORT_READY`, `missing_cogs_rows=405`, `manual_cogs_status=READY`, `likely_issue=manual_cogs.csv appears empty`
+- Latest missing-COGS outputs: `data/output/flipkart_api_pnl/api_missing_cogs_input_template.csv`, `data/output/flipkart_api_pnl/api_missing_cogs_summary.json`
+- Latest COGS join diagnostics: `manual_cogs_rows=0`, `manual_cogs_rows_with_numeric_cogs=0`, `matched_by_sku_count=0`, `matched_by_fsn_count=0`, `unmatched_monthly_rows=806`
+- Latest isolation verification: `status=PASS`, `missing_cogs_export_module_exists=true`, `missing_cogs_export_helper_exists=true`, `reports_api_not_called=true`, `write_endpoints_disabled=true`, `missing_cogs_output_redacted=true`
+- Hard constraints reaffirmed: do not touch the current report-based dashboard, do not touch Google Sheet, do not call Reports API, do not call Google Ads API, do not use write endpoints, do not print secrets/tokens/customer data, do not commit `manual_cogs.csv`, and keep the generated missing-COGS output local only
 
 ## Strict Rules
 - Read this context file first in every new Codex chat

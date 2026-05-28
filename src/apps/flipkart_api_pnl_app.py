@@ -394,6 +394,14 @@ def _render_cogs_status_cards(cogs_summary: dict[str, Any] | None, summary_frame
     cols[2].metric("COGS invalid", str(cogs_invalid_count))
     cols[3].metric("Margin ready", str(margin_ready_count))
 
+    if cogs_ready_count == 0:
+        st.warning("No COGS matched. Export missing COGS template, fill costs, then rerun COGS join.")
+        st.code(
+            ".\\run_flipkart_api_export_missing_cogs.ps1\n"
+            ".\\run_flipkart_api_cogs_join.ps1",
+            language="powershell",
+        )
+
 
 def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None:
     if not run_summary:

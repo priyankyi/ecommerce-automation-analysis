@@ -33,6 +33,7 @@ def main() -> int:
         "output_paths": output_paths,
         "files_changed": [path for path in output_paths.values() if path],
         "warnings": report.get("warnings") or [],
+        "cogs_join_diagnostics": report.get("cogs_join_diagnostics") or {},
     }
     if report.get("message"):
         payload["message"] = report["message"]

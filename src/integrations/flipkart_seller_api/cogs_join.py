@@ -74,6 +74,147 @@ def _manual_cogs_path(cogs_csv_path: str | Path | None) -> Path:
     return resolve_repo_path(DEFAULT_MANUAL_COGS_PATH)
 
 
+def _safe_number_or_none(value: Any) -> float | None:
+    return _safe_number(value)
+
+
+def _monthly_value(frame: pd.DataFrame, row_index: int, column: str) -> Any:
+    if column not in frame.columns or row_index >= len(frame.index):
+        return None
+    return frame.iloc[row_index].get(column)
+
+
+def _unique_nonempty_count(frame: pd.DataFrame, column: str) -> int:
+    if frame.empty or column not in frame.columns:
+        return 0
+    values = frame[column].fillna("").astype(str).map(_safe_text)
+    return int(values.ne("").sum())
+
+
+def _numeric_row_count(frame: pd.DataFrame, column: str) -> int:
+    if frame.empty or column not in frame.columns:
+        return 0
+    values = pd.to_numeric(frame[column], errors="coerce")
+    return int(values.notna().sum())
+
+
+def _manual_cogs_match_maps(cogs_frame: pd.DataFrame) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    by_sku: dict[str, dict[str, Any]] = {}
+    by_fsn: dict[str, dict[str, Any]] = {}
+    for record in cogs_frame.to_dict("records"):
+        sku = _safe_text(record.get("sku"))
+        fsn = _safe_text(record.get("fsn"))
+        if sku and sku not in by_sku:
+            by_sku[sku] = record
+        if fsn and fsn not in by_fsn:
+            by_fsn[fsn] = record
+    return by_sku, by_fsn
+
+
+def _manual_cogs_numeric_value(record: dict[str, Any] | None) -> float | None:
+    if not record:
+        return None
+    return _safe_number(record.get("cogs"))
+
+
+def build_cogs_join_diagnostics(monthly_frame: pd.DataFrame, cogs_frame: pd.DataFrame) -> dict[str, Any]:
+    cogs_by_sku, cogs_by_fsn = _manual_cogs_match_maps(cogs_frame)
+    monthly_rows = monthly_frame.to_dict("records")
+    manual_rows = cogs_frame.to_dict("records")
+
+    manual_cogs_rows = int(len(cogs_frame.index))
+    manual_cogs_rows_with_sku = int(sum(1 for record in manual_rows if _safe_text(record.get("sku"))))
+    manual_cogs_rows_with_fsn = int(sum(1 for record in manual_rows if _safe_text(record.get("fsn"))))
+    manual_cogs_rows_with_numeric_cogs = int(sum(1 for record in manual_rows if _safe_number(record.get("cogs")) is not None))
+    monthly_summary_sku_count = _unique_nonempty_count(monthly_frame, "sku")
+    monthly_summary_fsn_count = _unique_nonempty_count(monthly_frame, "fsn")
+
+    matched_by_sku_count = 0
+    matched_by_fsn_count = 0
+    unmatched_monthly_rows = 0
+    for record in monthly_rows:
+        sku = _safe_text(record.get("sku"))
+        fsn = _safe_text(record.get("fsn"))
+        sku_match = cogs_by_sku.get(sku) if sku else None
+        if _manual_cogs_numeric_value(sku_match) is not None:
+            matched_by_sku_count += 1
+            continue
+        fsn_match = cogs_by_fsn.get(fsn) if fsn else None
+        if _manual_cogs_numeric_value(fsn_match) is not None:
+            matched_by_fsn_count += 1
+            continue
+        unmatched_monthly_rows += 1
+
+    if manual_cogs_rows == 0:
+        likely_issue = "manual_cogs.csv appears empty"
+    elif manual_cogs_rows_with_numeric_cogs == 0:
+        likely_issue = "manual_cogs.csv has rows but cogs values are blank/non-numeric"
+    elif matched_by_sku_count + matched_by_fsn_count == 0:
+        likely_issue = "manual_cogs.csv has COGS but SKU/FSN do not match monthly summary"
+    else:
+        likely_issue = "manual_cogs.csv partially matches monthly summary"
+
+    return {
+        "manual_cogs_rows": manual_cogs_rows,
+        "manual_cogs_rows_with_sku": manual_cogs_rows_with_sku,
+        "manual_cogs_rows_with_fsn": manual_cogs_rows_with_fsn,
+        "manual_cogs_rows_with_numeric_cogs": manual_cogs_rows_with_numeric_cogs,
+        "monthly_summary_sku_count": monthly_summary_sku_count,
+        "monthly_summary_fsn_count": monthly_summary_fsn_count,
+        "matched_by_sku_count": matched_by_sku_count,
+        "matched_by_fsn_count": matched_by_fsn_count,
+        "unmatched_monthly_rows": unmatched_monthly_rows,
+        "likely_issue": likely_issue,
+    }
+
+
+def _match_manual_cogs_record(
+    row: dict[str, Any],
+    cogs_by_sku: dict[str, dict[str, Any]],
+    cogs_by_fsn: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any] | None, str]:
+    sku = _safe_text(row.get("sku"))
+    if sku and sku in cogs_by_sku:
+        return cogs_by_sku[sku], "SKU"
+    fsn = _safe_text(row.get("fsn"))
+    if fsn and fsn in cogs_by_fsn:
+        return cogs_by_fsn[fsn], "FSN"
+    return None, ""
+
+
+def _row_total_return_count(row: dict[str, Any]) -> float:
+    total_return_count = _safe_number(row.get("total_return_count"))
+    if total_return_count is not None:
+        return total_return_count
+    customer_return_count = _safe_number(row.get("customer_return_count")) or 0.0
+    courier_return_count = _safe_number(row.get("courier_return_count")) or 0.0
+    return customer_return_count + courier_return_count
+
+
+def _dedupe_missing_cogs_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    deduped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        sku = _safe_text(row.get("sku"))
+        fsn = _safe_text(row.get("fsn"))
+        dedupe_key = sku or (f"fsn:{fsn}" if fsn else f"row:{row.get('_source_index', 0)}")
+        if dedupe_key not in deduped:
+            deduped[dedupe_key] = row
+    return list(deduped.values())
+
+
+def _sort_missing_cogs_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        rows,
+        key=lambda row: (
+            -_safe_number_or_zero(row.get("ordered_qty")),
+            -_row_total_return_count(row),
+            _safe_text(row.get("product_title")).lower(),
+            _safe_text(row.get("sku")).lower(),
+            _safe_text(row.get("fsn")).lower(),
+        ),
+    )
+
+
 def load_manual_cogs(cogs_csv_path: str | Path | None = None) -> dict[str, Any]:
     path = _manual_cogs_path(cogs_csv_path)
     if not path.exists():
@@ -140,13 +281,7 @@ def _load_monthly_summary(monthly_summary_path: str | Path | None) -> tuple[pd.D
 
 
 def _lookup_cogs_row(row: dict[str, Any], cogs_by_sku: dict[str, dict[str, Any]], cogs_by_fsn: dict[str, dict[str, Any]]) -> tuple[dict[str, Any] | None, str]:
-    sku = _safe_text(row.get("sku"))
-    if sku and sku in cogs_by_sku:
-        return cogs_by_sku[sku], "SKU"
-    fsn = _safe_text(row.get("fsn"))
-    if fsn and fsn in cogs_by_fsn:
-        return cogs_by_fsn[fsn], "FSN"
-    return None, ""
+    return _match_manual_cogs_record(row, cogs_by_sku, cogs_by_fsn)
 
 
 def _gross_selling_price(row: dict[str, Any]) -> float | None:
@@ -261,13 +396,8 @@ def join_cogs_to_monthly_summary(
 
     cogs_by_sku: dict[str, dict[str, Any]] = {}
     cogs_by_fsn: dict[str, dict[str, Any]] = {}
-    for record in cogs_frame.to_dict("records"):
-        sku = _safe_text(record.get("sku"))
-        fsn = _safe_text(record.get("fsn"))
-        if sku and sku not in cogs_by_sku:
-            cogs_by_sku[sku] = record
-        if fsn and fsn not in cogs_by_fsn:
-            cogs_by_fsn[fsn] = record
+    cogs_by_sku, cogs_by_fsn = _manual_cogs_match_maps(cogs_frame)
+    diagnostics = build_cogs_join_diagnostics(monthly_frame, cogs_frame)
 
     joined_rows: list[dict[str, Any]] = []
     cogs_ready_count = 0
@@ -400,6 +530,7 @@ def join_cogs_to_monthly_summary(
         "cogs_pending_count": cogs_pending_count,
         "cogs_invalid_count": cogs_invalid_count,
         "margin_ready_count": margin_ready_count,
+        "cogs_join_diagnostics": diagnostics,
         "output_paths": {
             "monthly_summary_with_cogs": str(summary_output_path),
             "cogs_join_summary": str(json_output_path),
