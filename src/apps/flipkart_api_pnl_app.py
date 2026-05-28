@@ -68,6 +68,17 @@ def _load_csv_frame(filename: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _load_order_item_lookup_sample() -> str:
+    frame = _load_csv_frame(RETURN_DETAIL_FILENAME)
+    if frame.empty or "order_item_id" not in frame.columns:
+        return ""
+    order_item_ids = frame["order_item_id"].fillna("").astype(str).str.strip()
+    order_item_ids = order_item_ids[order_item_ids.ne("") & order_item_ids.ne("nan")]
+    if order_item_ids.empty:
+        return ""
+    return order_item_ids.iloc[0]
+
+
 def _bool_text(value: Any) -> str:
     return "Yes" if bool(value) else "No"
 
@@ -476,6 +487,13 @@ def _render_return_intelligence_drilldown(
 
 def _render_order_item_lookup() -> None:
     st.subheader("Order Item Lookup")
+    sample_order_item_id = _load_order_item_lookup_sample()
+    if "api_order_item_lookup_input" not in st.session_state:
+        st.session_state["api_order_item_lookup_input"] = sample_order_item_id
+    if sample_order_item_id:
+        st.caption("Sample loaded from local return detail data. Live API lookup runs only after clicking the button.")
+    else:
+        st.info("No local sample found. Run return intelligence first.")
     order_item_id = st.text_input("order_item_id", key="api_order_item_lookup_input")
     lookup_clicked = st.button("Lookup read-only live status", type="primary")
 
@@ -504,23 +522,27 @@ def _render_order_item_lookup() -> None:
     if _safe_text(lookup_state.get("order_item_id")):
         result = lookup_state.get("result") or {}
         fields = result.get("fields") or {}
-        st.json(
-            {
-                "status": result.get("status"),
-                "http_status": result.get("http_status"),
-                "message": result.get("message"),
-                "order_item_id": fields.get("order_item_id") or _safe_text(lookup_state.get("order_item_id")),
-                "order_id": fields.get("order_id"),
-                "shipment_id": fields.get("shipment_id"),
-                "sku": fields.get("sku"),
-                "fsn": fields.get("fsn"),
-                "listing_id": fields.get("listing_id"),
-                "product_title": fields.get("product_title"),
-                "order_status": fields.get("order_status"),
-                "shipment_status": fields.get("shipment_status"),
-                "courier_return": fields.get("courier_return"),
-            }
+        lookup_summary = pd.DataFrame(
+            [
+                {
+                    "status": _safe_text(result.get("status")),
+                    "http_status": _safe_text(result.get("http_status")),
+                    "message": _safe_text(result.get("message")),
+                    "return_id": _safe_text(result.get("return_id")),
+                    "order_item_id": _safe_text(fields.get("order_item_id") or lookup_state.get("order_item_id")),
+                    "order_id": _safe_text(fields.get("order_id")),
+                    "shipment_id": _safe_text(fields.get("shipment_id")),
+                    "sku": _safe_text(fields.get("sku")),
+                    "fsn": _safe_text(fields.get("fsn")),
+                    "listing_id": _safe_text(fields.get("listing_id")),
+                    "product_title": _safe_text(fields.get("product_title")),
+                    "order_status": _safe_text(fields.get("order_status")),
+                    "shipment_status": _safe_text(fields.get("shipment_status")),
+                    "courier_return": _safe_text(fields.get("courier_return")),
+                }
+            ]
         )
+        st.dataframe(lookup_summary, use_container_width=True, hide_index=True)
 
         local_detail = _find_order_lookup_detail(_safe_text(lookup_state.get("order_item_id")))
         st.subheader("Local Return Detail Match")
@@ -529,6 +551,8 @@ def _render_order_item_lookup() -> None:
         else:
             local_columns = [
                 "return_source",
+                "return_id",
+                "order_item_id",
                 "return_reason",
                 "return_sub_reason",
                 "comments",
@@ -540,7 +564,17 @@ def _render_order_item_lookup() -> None:
             st.dataframe(
                 _prepare_display_frame(
                     local_detail[existing_local_columns],
-                    string_columns=["return_source", "return_reason", "return_sub_reason", "comments", "return_status", "created_at", "modified_at"],
+                    string_columns=[
+                        "return_source",
+                        "return_id",
+                        "order_item_id",
+                        "return_reason",
+                        "return_sub_reason",
+                        "comments",
+                        "return_status",
+                        "created_at",
+                        "modified_at",
+                    ],
                 ),
                 use_container_width=True,
             )
