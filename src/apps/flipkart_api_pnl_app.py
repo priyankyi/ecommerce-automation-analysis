@@ -1,32 +1,35 @@
-"""Separate Streamlit app for Flipkart API P&L and Live Ops."""
+"""Separate Streamlit app for Flipkart API Live Ops and Return Intelligence."""
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
 import streamlit as st
 
 from src.integrations.flipkart_seller_api.config import load_config
-from src.integrations.flipkart_seller_api.db import fetch_recent, init_db
-from src.integrations.flipkart_seller_api.listings import get_listing_by_sku
-from src.integrations.flipkart_seller_api.orders import lookup_order, lookup_order_item, lookup_shipment
-from src.integrations.flipkart_seller_api.reports import run_reports_access_test
-from src.integrations.flipkart_seller_api.return_intelligence import calculate_return_rates_for_fsn_sku, fetch_returns_by_date_range
-from src.integrations.flipkart_seller_api.test_flipkart_api_capabilities import run_audit
 
 
 PAGES = [
     "API Health",
-    "Capability Audit",
-    "Reports Access Test",
-    "Live Order / Order Item Lookup",
-    "FSN/SKU Return Intelligence",
-    "Listing / Inventory Live Check",
-    "API P&L Ledger",
-    "API vs Existing Report Reconciliation",
+    "API Return Intelligence",
+    "API P&L",
 ]
+
 AUDIT_FILENAME = "flipkart_api_capability_audit.json"
+ORDER_SEARCH_DIAGNOSTIC_FILENAME = "api_order_search_diagnostic.json"
+RETURN_DETAIL_FILENAME = "api_return_intelligence_detail.csv"
+RETURN_SUMMARY_FILENAME = "api_return_intelligence_summary.csv"
+RETURN_SUMMARY_JSON_FILENAME = "api_return_intelligence_summary.json"
+DENOMINATOR_SUMMARY_FILENAME = "api_order_denominator_summary.csv"
+DENOMINATOR_JSON_FILENAME = "api_order_denominator_summary.json"
+RETURN_RATE_SUMMARY_FILENAME = "api_return_rate_summary.csv"
+RETURN_RATE_JSON_FILENAME = "api_return_rate_summary.json"
+OVERLAP_JSON_FILENAME = "api_return_rate_overlap_diagnostic.json"
+MISSING_DENOMINATOR_FILENAME = "api_return_rate_missing_denominator.csv"
 
 
 def password_gate() -> bool:
@@ -37,12 +40,11 @@ def password_gate() -> bool:
     return entered == config.app_password
 
 
-def _audit_path() -> Path:
-    return load_config().output_dir / AUDIT_FILENAME
+def _output_dir() -> Path:
+    return load_config().output_dir
 
 
-def _load_audit() -> dict | None:
-    path = _audit_path()
+def _safe_json_load(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
@@ -51,145 +53,226 @@ def _load_audit() -> dict | None:
         return None
 
 
-def _returns_endpoint_warning(audit: dict | None) -> str | None:
-    if not audit:
-        return None
-    token_status = audit.get("token", {}).get("status")
-    if token_status != "READY":
-        return None
-    for key in ("returns_customer", "returns_courier"):
-        probe = audit.get(key, {})
-        if probe.get("status") == "ENDPOINT_PERMISSION_DENIED" or probe.get("http_status") == 403:
-            return f"{key.replace('_', ' ').title()} endpoint is blocked with 403 permission denied."
-        if probe.get("status") == "NOT_FOUND" or probe.get("http_status") == 404:
-            return f"{key.replace('_', ' ').title()} endpoint returned 404 and needs endpoint or seller-scope verification."
-        if probe.get("status") == "INVALID_PARAMETERS" or probe.get("http_status") == 422:
-            return f"{key.replace('_', ' ').title()} endpoint rejected the probe parameters."
-    return None
+def _load_csv_frame(filename: str) -> pd.DataFrame:
+    path = _output_dir() / filename
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path)
+    except Exception:
+        return pd.DataFrame()
 
 
-def _comment_field_notice(audit: dict | None) -> str | None:
-    if not audit:
-        return None
-    comment_fields = audit.get("comment_field_detection", {})
-    if not comment_fields.get("customer_comment_available"):
-        return "Customer comments not confirmed from API payload."
-    return None
+def _bool_text(value: Any) -> str:
+    return "Yes" if bool(value) else "No"
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def main() -> None:
     st.set_page_config(page_title="Flipkart API P&L Console", layout="wide")
     st.title("Flipkart API P&L Console")
-    st.caption("Isolated read-only API app. Reports-backed P&L stays disabled until Reports API access is verified.")
+    st.caption("Isolated read-only API app. Reports-backed P&L stays disabled until Reports API access is available.")
+
     if not password_gate():
         st.warning("Password required.")
         return
 
-    init_db()
-    page = st.sidebar.radio("Page", PAGES)
     config = load_config()
+    page = st.sidebar.radio("Page", PAGES)
     st.sidebar.write(config.public_summary())
-    audit = _load_audit()
+
+    audit_path = _output_dir() / AUDIT_FILENAME
+    summary_json_path = _output_dir() / RETURN_SUMMARY_JSON_FILENAME
+    order_search_diagnostic_path = _output_dir() / ORDER_SEARCH_DIAGNOSTIC_FILENAME
+    denominator_json_path = _output_dir() / DENOMINATOR_JSON_FILENAME
+    detail_frame = _load_csv_frame(RETURN_DETAIL_FILENAME)
+    summary_frame = _load_csv_frame(RETURN_SUMMARY_FILENAME)
+    denominator_frame = _load_csv_frame(DENOMINATOR_SUMMARY_FILENAME)
+    return_rate_frame = _load_csv_frame(RETURN_RATE_SUMMARY_FILENAME)
+    audit = _safe_json_load(audit_path)
+    summary_json = _safe_json_load(summary_json_path)
+    order_search_diagnostic = _safe_json_load(order_search_diagnostic_path)
+    denominator_json = _safe_json_load(denominator_json_path)
+    return_rate_json = _safe_json_load(_output_dir() / RETURN_RATE_JSON_FILENAME)
+    overlap_json = _safe_json_load(_output_dir() / OVERLAP_JSON_FILENAME)
+    missing_denominator_frame = _load_csv_frame(MISSING_DENOMINATOR_FILENAME)
 
     if page == "API Health":
-        st.subheader("Latest capability audit")
+        st.subheader("Token and endpoint health")
         if not audit:
-            st.info("Run capability audit first.")
+            st.info("Run the capability audit first to populate health status.")
             return
-        st.json(audit)
-        endpoint_warning = _returns_endpoint_warning(audit)
-        if endpoint_warning:
-            st.warning(endpoint_warning)
-        comment_notice = _comment_field_notice(audit)
-        if comment_notice:
-            st.info(comment_notice)
-        elif audit.get("comment_field_detection", {}).get("customer_comment_available"):
-            st.success("Customer comments confirmed from API payload.")
+
+        st.json(
+            {
+                "token_status": audit.get("token", {}).get("status"),
+                "returns_customer_status": audit.get("returns_customer", {}).get("status"),
+                "returns_courier_status": audit.get("returns_courier", {}).get("status"),
+                "reports_status": audit.get("reports_api_status") or audit.get("reports", {}).get("status") or "UNAVAILABLE",
+                "safe_to_build_live_ops": audit.get("safe_to_build_live_ops"),
+                "safe_to_build_return_intelligence": audit.get("safe_to_build_return_intelligence"),
+                "safe_to_build_pnl": audit.get("safe_to_build_pnl"),
+            }
+        )
+        st.info("P&L remains disabled because Reports API access is blocked or unavailable.")
         st.caption(f"Audit file: {AUDIT_FILENAME}")
-        st.subheader("Recent health rows")
-        st.dataframe(fetch_recent("api_health_check", 25), use_container_width=True)
-    elif page == "Capability Audit":
-        st.info("This runs only small probes and does not call Reports API unless requested.")
-        date_from = st.text_input("Date from", "2026-05-01")
-        date_to = st.text_input("Date to", "2026-05-02")
-        max_results = st.number_input("Max results", min_value=1, max_value=25, value=5)
-        include_reports = st.checkbox("Include reports probe", value=False)
-        test_sku = st.text_input("Test SKU (optional)")
-        test_order_item_id = st.text_input("Test Order Item ID (optional)")
-        if st.button("Run capability audit"):
-            args = type(
-                "Args",
-                (),
-                {
-                    "test_sku": test_sku or None,
-                    "test_fsn": None,
-                    "test_order_item_id": test_order_item_id or None,
-                    "test_return_id": None,
-                    "date_from": date_from or None,
-                    "date_to": date_to or None,
-                    "include_reports": include_reports,
-                    "max_results": int(max_results),
-                    "save_schema": "true",
-                },
-            )()
-            st.json(run_audit(args))
-    elif page == "Reports Access Test":
-        st.warning("Reports API not verified. P&L ledger stays disabled until this passes.")
-        date_from = st.text_input("Date from", "2026-05-01")
-        date_to = st.text_input("Date to", "2026-05-02")
-        if st.button("Run Reports API access probe"):
-            st.json(run_reports_access_test(date_from, date_to))
-    elif page == "Live Order / Order Item Lookup":
-        lookup_type = st.selectbox("Lookup type", ["Order Item ID", "Order ID", "Shipment ID"])
-        value = st.text_input("Lookup value")
-        if st.button("Run lookup") and value:
-            if lookup_type == "Order Item ID":
-                st.json(_safe_display(lookup_order_item(value)))
-            elif lookup_type == "Order ID":
-                st.json(_safe_display(lookup_order(value)))
-            else:
-                st.json(_safe_display(lookup_shipment(value)))
-        st.dataframe(fetch_recent("api_order_items", 50), use_container_width=True)
-    elif page == "FSN/SKU Return Intelligence":
-        source = st.selectbox("Return source", ["customer_return", "courier_return"])
-        fsn = st.text_input("FSN")
-        sku = st.text_input("SKU")
-        date_from = st.text_input("Date from")
-        date_to = st.text_input("Date to")
-        if st.button("Fetch tiny return sample"):
-            st.json(_safe_display(fetch_returns_by_date_range(source, date_from or None, date_to or None, 1)))
-        if st.button("Calculate cached return rates"):
-            st.json(calculate_return_rates_for_fsn_sku(fsn or None, sku or None, date_from or None, date_to or None))
-        st.dataframe(fetch_recent("api_return_fsn_summary", 50), use_container_width=True)
-    elif page == "Listing / Inventory Live Check":
-        sku = st.text_input("SKU for listing check")
-        if st.button("Fetch listing") and sku:
-            st.json(_safe_display(get_listing_by_sku(sku)))
-        st.dataframe(fetch_recent("api_listings", 50), use_container_width=True)
-    elif page == "API P&L Ledger":
-        if audit and audit.get("safe_to_build_pnl"):
-            st.success("Reports access is safe enough for P&L builds.")
-            st.dataframe(fetch_recent("api_pnl_ledger", 50), use_container_width=True)
+
+    elif page == "API Return Intelligence":
+        st.subheader("API Return Intelligence")
+        denominator_status = (return_rate_json or {}).get("denominator_status") or (denominator_json or {}).get("denominator_status") or "MISSING_DENOMINATOR"
+        order_denominator_rows = _safe_int((denominator_json or {}).get("order_item_rows"))
+        return_summary_rows = _safe_int((overlap_json or return_rate_json or {}).get("return_summary_rows"))
+        denominator_summary_rows = _safe_int((overlap_json or return_rate_json or {}).get("denominator_summary_rows"))
+        overlap_sku_count = _safe_int((overlap_json or return_rate_json or {}).get("overlap_sku_count"))
+        overlap_fsn_count = _safe_int((overlap_json or return_rate_json or {}).get("overlap_fsn_count"))
+        populated_rate_rows = _safe_int((overlap_json or return_rate_json or {}).get("populated_rate_rows"))
+        missing_denominator_rows = _safe_int((overlap_json or return_rate_json or {}).get("missing_denominator_return_rows"))
+        customer_rate_populated = _safe_int((return_rate_json or {}).get("customer_return_rate_populated_count"))
+        courier_rate_populated = _safe_int((return_rate_json or {}).get("courier_return_rate_populated_count"))
+        customer_return_rows = _safe_int((summary_json or {}).get("customer_return_rows"))
+        courier_return_rows = _safe_int((summary_json or {}).get("courier_return_rows"))
+        total_return_rows = _safe_int((summary_json or {}).get("total_return_rows"))
+        comments_found_count = _safe_int((summary_json or {}).get("comments_found_count"))
+
+        if missing_denominator_rows:
+            st.warning("Return counts/comments are available, but return % requires matching order denominator rows.")
+        elif denominator_status == "MISSING_DENOMINATOR":
+            st.warning("Return counts/comments are available, but return % requires matching order denominator rows.")
         else:
-            st.warning("P&L ledger is disabled until the latest capability audit marks reports safe_to_build_pnl true.")
+            st.success(f"Denominator status: {denominator_status}")
+
+        if return_rate_json:
+            st.caption(f"Date range: {return_rate_json.get('date_from') or ''} to {return_rate_json.get('date_to') or ''}")
+        else:
+            st.info("Run the return-rate build first to populate the safe output files.")
+
+        metric_cols = st.columns(10)
+        metric_cols[0].metric("Denominator status", denominator_status)
+        metric_cols[1].metric("Order denominator rows", order_denominator_rows)
+        metric_cols[2].metric("Return summary rows", return_summary_rows)
+        metric_cols[3].metric("Denominator summary rows", denominator_summary_rows)
+        metric_cols[4].metric("Overlap SKU count", overlap_sku_count)
+        metric_cols[5].metric("Overlap FSN count", overlap_fsn_count)
+        metric_cols[6].metric("Populated rate rows", populated_rate_rows)
+        metric_cols[7].metric("Missing denominator rows", missing_denominator_rows)
+        metric_cols[8].metric("Customer rate rows", customer_rate_populated)
+        metric_cols[9].metric("Courier rate rows", courier_rate_populated)
+
+        st.caption("Customer return % is product/listing/QC risk. Courier return % is logistics/RTO risk. Total return % is operational pressure only.")
+        st.caption(f"Customer return rows: {customer_return_rows} | Courier return rows: {courier_return_rows} | Total return rows: {total_return_rows} | Comments available: {comments_found_count}")
+
+        if order_search_diagnostic:
+            best_variant = order_search_diagnostic.get("best_variant") or {}
+            st.subheader("Latest order search diagnostic")
+            st.json(
+                {
+                    "successful_variants": order_search_diagnostic.get("successful_variants"),
+                    "best_variant_found": bool(best_variant.get("name")),
+                    "best_variant": {
+                        "name": best_variant.get("name") or "",
+                        "endpoint": best_variant.get("endpoint") or "",
+                        "order_item_rows_extracted": best_variant.get("order_item_rows_extracted") or 0,
+                    },
+                }
+            )
+        else:
+            st.info("Run the order search diagnostic to populate the denominator search summary.")
+
+        if return_rate_frame.empty:
+            st.info("No return-rate rows found yet.")
+        else:
+            st.subheader("Return rate summary")
+            rate_columns = [
+                "fsn",
+                "sku",
+                "product_title",
+                "denominator_status",
+                "order_item_count",
+                "customer_return_count",
+                "courier_return_count",
+                "total_return_count",
+                "customer_return_rate",
+                "courier_return_rate",
+                "total_return_rate",
+                "customer_return_risk_level",
+                "courier_return_risk_level",
+                "total_return_pressure_level",
+            ]
+            existing_rate_columns = [column for column in rate_columns if column in return_rate_frame.columns]
+            st.dataframe(return_rate_frame[existing_rate_columns], use_container_width=True)
+
+        if denominator_frame.empty:
+            st.info("No denominator summary rows found yet.")
+        else:
+            st.subheader("Order denominator summary")
+            st.dataframe(denominator_frame, use_container_width=True)
+
+        if not missing_denominator_frame.empty:
+            st.subheader("Missing denominator rows")
+            missing_columns = [
+                "fsn",
+                "sku",
+                "product_title",
+                "denominator_status",
+                "customer_return_count",
+                "courier_return_count",
+                "total_return_count",
+                "top_customer_return_reason",
+                "top_courier_return_reason",
+            ]
+            existing_missing_columns = [column for column in missing_columns if column in missing_denominator_frame.columns]
+            st.dataframe(missing_denominator_frame[existing_missing_columns], use_container_width=True)
+
+        if detail_frame.empty:
+            st.info("No detail rows found yet.")
+        else:
+            st.subheader("Detail rows")
+            detail_columns = [
+                "return_source",
+                "return_id",
+                "order_item_id",
+                "order_id",
+                "sku",
+                "fsn",
+                "listing_id",
+                "product_title",
+                "return_reason",
+                "return_sub_reason",
+                "comments",
+                "comments_present",
+                "return_status",
+                "order_status",
+                "shipment_status",
+                "join_status",
+                "created_at",
+                "modified_at",
+                "fetched_at",
+            ]
+            existing_columns = [column for column in detail_columns if column in detail_frame.columns]
+            st.dataframe(detail_frame[existing_columns], use_container_width=True)
+
+        st.caption(f"Summary JSON: {RETURN_SUMMARY_JSON_FILENAME}")
+        st.caption(f"Denominator summary JSON: {DENOMINATOR_JSON_FILENAME}")
+        st.caption(f"Return-rate JSON: {RETURN_RATE_JSON_FILENAME}")
+        st.caption(f"Order search diagnostic JSON: {ORDER_SEARCH_DIAGNOSTIC_FILENAME}")
+        st.caption(f"Detail CSV: {RETURN_DETAIL_FILENAME}")
+
     else:
-        st.info("Reconciliation is a later phase. It will compare API cache with the existing report dashboard without writing to the current dashboard sheet.")
-        st.dataframe(fetch_recent("api_vs_excel_reconciliation", 50), use_container_width=True)
-
-
-def _safe_display(result: dict) -> dict:
-    clean = {key: value for key, value in result.items() if key not in {"access_token"}}
-    if "data" in clean:
-        clean["data_schema"] = _schema(clean.pop("data"))
-    return clean
-
-
-def _schema(value):
-    if isinstance(value, dict):
-        return {key: type(item).__name__ for key, item in value.items()}
-    if isinstance(value, list) and value and isinstance(value[0], dict):
-        return {key: type(item).__name__ for key, item in value[0].items()}
-    return type(value).__name__
+        st.subheader("API P&L")
+        st.warning("Reports API access is blocked/unavailable. API P&L cannot be built yet.")
+        if audit:
+            st.json(
+                {
+                    "reports_status": audit.get("reports_api_status") or audit.get("reports", {}).get("status") or "UNAVAILABLE",
+                    "safe_to_build_pnl": audit.get("safe_to_build_pnl"),
+                }
+            )
 
 
 if __name__ == "__main__":

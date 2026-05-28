@@ -1060,17 +1060,17 @@ Split the current order-item explorer into two clean layers so the team gets one
 ### Next App Pages Map
 - `API Health`: token/config/db status only; no secret/token display
 - `Capability Audit`: tiny returns probes, optional SKU/order-item probes, safe schema output
-- `Reports Access Test`: explicit-only Reports API probe; P&L remains disabled until this passes
+- `Reports Access Test`: explicit-only Reports API probe; P&L remains disabled until access is proven and blocked reports should surface as `BLOCKED` or `UNAVAILABLE`
 - `Live Order / Order Item Lookup`: read-only lookup only when an ID is supplied
-- `FSN/SKU Return Intelligence`: use cached returns/order/listing rows to calculate customer/courier return rates
+- `FSN/SKU Return Intelligence`: use cached returns/order/listing rows to calculate customer/courier return rates and join by `orderItemId`
 - `Listing / Inventory Live Check`: read-only listing lookup only when SKU is supplied
 - `API P&L Ledger`: disabled until Reports API access passes
 
 ### Next Patch Plan
-1. Add local `.env` loader support for `credentials/flipkart_api.env` without committing the real file
-2. Harden token and client results so token/client secret never appear in console, Streamlit, logs, or SQLite
-3. Make returns probes tiny by default and write only safe schema/summary JSON
-4. Add explicit payload-field detection for order item ID, order ID, FSN, SKU, reason, sub-reason, and comment-like fields
+1. Cap capability-audit sample storage and processing to `--max-results`
+2. Mark Reports API as `BLOCKED` or `UNAVAILABLE` when all tested report types fail
+3. Build a read-only `orderItemId` join probe for shipment/order/listing field detection
+4. Build the first FSN/SKU Return Intelligence backend with source counts and comments/reasons tables
 5. Keep listing and order/shipment probes opt-in through supplied SKU/order item ID
 6. Keep Reports API checks behind `--include-reports`
 7. Add or update Streamlit API Health and Capability Audit panels to read safe summaries from SQLite/output
@@ -1104,7 +1104,8 @@ python -m src.safety.check_repo_safety
 - Invalid credentials: return `AUTH_FAILED`, show masked client ID only, do not print secret/token
 - Token failure: return structured token error with HTTP status and safe message, do not proceed to probes
 - `403` Reports API blocked: mark `reports_access_ok=false`, keep Live Ops usable, keep API P&L Ledger disabled
-- Returns pagination: enforce tiny page limits, detect repeated `nextUrl`, stop on loop risk, log safe pagination summary only
+- `404` or access-blocked Reports API: mark report type `BLOCKED` or `UNAVAILABLE` instead of `READY`
+- Returns pagination: enforce tiny page limits, detect repeated `nextUrl`, cap stored sample rows to the requested `max-results`, stop on loop risk, log safe pagination summary only
 - Comment fields missing: set `customer_comment_available=false`, use reason/sub-reason only, do not claim comments exist
 - `orderItemId` missing: store schema warning, skip order-item joins, require order/shipment/listing fallback
 - SKU/FSN join missing: keep rows unresolved, record missing join warning, do not force low-confidence joins into return-rate summaries
@@ -1129,6 +1130,135 @@ python -m src.safety.check_repo_safety
 - The Streamlit `API Health` page also shows `Customer comments not confirmed from API payload.` when comments are not detected
 - The audit output remains redacted and does not include token, secret, or raw auth header values
 - The API app stays isolated from the current dashboard and the current marketplace report pipeline
+
+### Reports Access Test Complete - 2026-05-28
+- Latest result: token `READY`
+- Latest token expiry: `2026-07-04T06:49:18Z`
+- `returns_customer=READY`, HTTP `200`
+- `returns_courier=READY`, HTTP `200`
+- Return payload confirmed `orderItemId=true`, `return reason=true`, `return sub-reason=true`, `comments=true`
+- Return payload does not directly expose `SKU`
+- Return payload does not directly expose `FSN`
+- Reports API test outcome: all tested report types returned `404` or access blocked
+- Tested report types: `profit_loss_report`, `settled_transaction_ledger`, `sales_ledger`, `orders_report`, `returns_report`, `gst_returns_report`, `commission_invoice_report`, `commission_invoice_transaction_report`
+- Decision: do not build API P&L yet
+- `safe_to_build_pnl=false`
+- Build path now: Flipkart API Live Ops + Return Intelligence
+- Core join logic: `returns.orderItemId -> order/shipment API -> SKU/FSN/listing data -> FSN/SKU return intelligence`
+- Business rule: customer return is product/listing/QC risk
+- Business rule: courier return is logistics/RTO/delivery/RTO risk
+- Business rule: total return is operational pressure only
+- API P&L remains disabled until Reports API access is proven
+- Known issue to fix: capability audit requested `max-results 5` but stored `rows_seen` returned `25`
+- Next patch goal: cap stored and processed sample rows to `max-results` and avoid accidental larger fetches
+- Next patch goal: build a read-only `orderItemId` join probe that accepts `--test-order-item-id` or uses a return sample value, then detects SKU/FSN/listingId/productTitle fields without printing raw customer data
+- Next patch goal: build first FSN/SKU Return Intelligence backend with return count by source, customer return count, courier return count, comments/reasons table, and a denominator placeholder until order/shipment counts are available
+- Keep the current report-based dashboard separate
+- Do not touch the current Google Sheet
+- Do not run write endpoints
+
+### API Live Ops + Return Intelligence Foundation - 2026-05-28
+- Capability audit now caps sampled rows to `--max-results` before schema detection and writes only safe schema/output summaries
+- Reports API is surfaced as `ACCESS_BLOCKED` and `safe_to_build_pnl=false`
+- `orderItemId` join probe is wired through read-only shipment/order lookups and auto-probe uses the first detected return sample ID only
+- Safe return-intelligence outputs are written to `data/output/flipkart_api_pnl/api_return_sample_summary.csv` and `data/output/flipkart_api_pnl/api_return_order_item_join_sample.csv`
+- Streamlit API app is now file-backed for health and return-intelligence views, and the P&L page is disabled until Reports API access is available
+- Isolation verifier now checks the return-join probe helper, safe output redaction, dashboard independence, and disabled write/action paths
+- Validation completed: `py_compile`, isolated capability audit, isolation verifier, and repo safety all passed
+
+### API Return Intelligence Verified Join Probe - 2026-05-28
+- Latest verified result: `status=RETURN_JOIN_PROBE_READY`
+- Latest verified result: `reports_api_status=ACCESS_BLOCKED`
+- Latest verified result: `safe_to_build_pnl=false`
+- Latest verified result: `safe_to_build_live_ops=true`
+- Latest verified result: `safe_to_build_return_intelligence=true`
+- Return payload verified: `comments_available=true`, `order_item_id_found=true`, `sku_direct_found=false`, `fsn_direct_found=false`
+- Order-item join verified: `auto_probe_ran=true`, `order_item_join_possible=true`, `sku_found_via_join=true`, `fsn_found_via_join=true`, `listing_id_found_via_join=true`, `shipment_lookup.status=READY`
+- Core data flow is now `Flipkart Returns API -> customer_return/courier_return -> orderItemId -> Shipment/Order API lookup -> SKU/FSN/listingId -> FSN/SKU return summary -> Streamlit Return Intelligence page`
+- Business rule confirmed: customer return is product/listing/QC risk
+- Business rule confirmed: courier return is logistics/RTO/delivery risk
+- Business rule confirmed: total return is operational pressure only
+- Decision confirmed: build API Return Intelligence first
+- API P&L remains disabled until Reports API access becomes available
+- Next patch goal: build FSN/SKU return summary from API data using a small capped date range first
+- Next patch goal: separate customer_return and courier_return while preserving comments and reasons
+- Next patch goal: keep SKU/FSN joining through `orderItemId` lookup only
+- Next patch goal: save only safe normalized outputs and add the Streamlit Return Intelligence page
+- Guard rails: do not touch the current report-based dashboard, do not touch the current Google Sheet, do not use write endpoints, do not print secrets, tokens, raw payloads, names, addresses, or phone numbers
+
+### API Return Intelligence Engine Built - 2026-05-28
+- Latest verified result: `status=SUCCESS_WITH_WARNINGS`
+- Latest build output: `date_from=2026-05-01`, `date_to=2026-05-02`, `customer_return_rows=25`, `courier_return_rows=25`, `joined_rows=50`, `summary_rows=34`
+- Latest build output: `sku_found_count=50`, `fsn_found_count=50`, `comments_found_count=37`, `denominator_status=PENDING_ORDER_DENOMINATOR`
+- Safe output files written: `data/output/flipkart_api_pnl/api_return_intelligence_detail.csv`, `data/output/flipkart_api_pnl/api_return_intelligence_summary.csv`, `data/output/flipkart_api_pnl/api_return_intelligence_summary.json`
+- New isolated build helper added: `src/integrations/flipkart_seller_api/build_return_intelligence.py`
+- New isolated PowerShell helper added: `run_flipkart_api_return_intelligence.ps1`
+- Streamlit API app now reads the safe return-intelligence outputs only and keeps API P&L disabled with the blocked Reports API message
+- Isolation verifier now checks the return-intelligence CLI/helper, safe output redaction, dashboard independence, and disabled write/action paths
+- Validation completed: `py_compile=PASS`, `return_intelligence=PASS`, `isolation=PASS`, `safety=PASS`
+- Decision unchanged: `safe_to_build_pnl=false`
+- Decision confirmed: `safe_to_build_return_intelligence=true`
+- Next step: build order denominator sync so customer/courier return percentages can be calculated safely
+
+### API Return Intelligence Verified - 2026-05-28
+- Latest verified result: `status=API_RETURN_INTELLIGENCE_READY`
+- Latest verified result: `safe_to_build_pnl=false`
+- Latest verified result: `safe_to_build_return_intelligence=true`
+- Latest verified result: `customer_return_rows=25`, `courier_return_rows=25`, `joined_rows=50`, `summary_rows=34`
+- Latest verified result: `sku_found_count=50`, `fsn_found_count=50`, `comments_found_count=37`, `denominator_status=PENDING_ORDER_DENOMINATOR`
+- Safe output files verified: `data/output/flipkart_api_pnl/api_return_intelligence_detail.csv`, `data/output/flipkart_api_pnl/api_return_intelligence_summary.csv`, `data/output/flipkart_api_pnl/api_return_intelligence_summary.json`
+- Decision confirmed: return comments/reasons by FSN/SKU are now possible
+- Decision confirmed: return percentage remains unavailable until order denominator sync is built
+- Next build goal: build API Order Denominator Sync to calculate customer/courier return percentage
+- Required denominator logic: use order/shipment API to fetch order/order-item rows for the selected date range, join/order extract SKU and FSN, count order items by FSN/SKU, then calculate `Customer_Return_Rate`, `Courier_Return_Rate`, and `Total_Return_Rate`
+- Business rule reaffirmed: customer return rate is product/listing/QC risk
+- Business rule reaffirmed: courier return rate is logistics/RTO/delivery risk
+- Business rule reaffirmed: total return rate is operational pressure only
+- API P&L remains disabled because Reports API is blocked
+- Guard rails: do not touch the current report-based Flipkart dashboard, do not touch the current Google Sheet, do not touch Google Ads, do not call Reports API, do not use write/action endpoints, do not print credentials or full raw customer data, do not mass fetch, use a small capped sample first
+
+### API Order Denominator + Return Rates Built - 2026-05-28
+- Latest verified result: `status=SUCCESS_WITH_WARNINGS`
+- Latest denominator build output: `date_from=2026-05-01`, `date_to=2026-05-02`, `order_item_rows=0`, `summary_rows=0`, `sku_found_count=0`, `fsn_found_count=0`
+- Latest denominator warnings: `Live shipment search was unavailable for denominator sync.`, `Live shipment search returned no rows and no cached order items matched the date window.`
+- Latest return-rate build output: `date_from=2026-05-01`, `date_to=2026-05-02`, `return_rate_summary_rows=34`, `customer_return_rate_populated_count=0`, `courier_return_rate_populated_count=0`
+- Latest verified result: `status=API_RETURN_RATE_READY`
+- Latest verified result: `return intelligence works`, `customer_return_rows=25`, `courier_return_rows=25`, `joined_rows=50`
+- Latest verified result: `sku/fsn join from return orderItemId works`, `return_rate_summary_rows=34`, `order_item_rows=0`, `denominator_summary_rows=0`
+- Latest verified result: `customer_return_rate_populated_count=0`, `courier_return_rate_populated_count=0`, `denominator_status=MISSING_DENOMINATOR`
+- Safe output files written: `data/output/flipkart_api_pnl/api_order_denominator_detail.csv`, `data/output/flipkart_api_pnl/api_order_denominator_summary.csv`, `data/output/flipkart_api_pnl/api_order_denominator_summary.json`, `data/output/flipkart_api_pnl/api_return_rate_summary.csv`, `data/output/flipkart_api_pnl/api_return_rate_summary.json`
+- New isolated helpers added: `src/integrations/flipkart_seller_api/order_denominator.py`, `src/integrations/flipkart_seller_api/build_order_denominator.py`, `src/integrations/flipkart_seller_api/build_return_rates.py`
+- New isolated PowerShell helpers added: `run_flipkart_api_order_denominator.ps1`, `run_flipkart_api_return_rates.ps1`
+- Streamlit API app now shows order denominator, return-rate summary, and the isolated denominator/return-rate JSON status on the API Return Intelligence page
+- Isolation verifier now checks the denominator/rate helpers and redacts the new safe outputs
+- Validation completed: `py_compile=PASS`, `order_denominator=PASS`, `return_rates=PASS`, `isolation=PASS`, `safety=PASS`
+- Decision unchanged: `safe_to_build_pnl=false`
+- Decision confirmed: `safe_to_build_return_intelligence=true`
+- Interpretation: return counts/comments/reasons by FSN/SKU work, but return percentage cannot be calculated until order/shipment denominator data is available
+- Next build goal: build a safe Shipment/Order Search Diagnostic for read-only denominator search variants, not more UI
+- Diagnostic focus: shipment type/state variants, date filter variants, page size variants, optional SKU filter, and optional wider date range
+- Decision after diagnostic: if a shipment/order search variant returns order rows, use it for denominator sync; if all variants fail, API-only return percentage remains blocked until an approved order denominator source is available
+
+### API Order Search Diagnostic + Denominator Recovery - 2026-05-28
+- Latest diagnostic result: `status=SUCCESS`, `variants_tested=8`, `successful_variants=4`, `best_variant=orders.orderDate`, `order_item_rows_extracted=5`
+- Latest diagnostic result: shipment variants `preDispatch/orderDate=200/0`, `postDispatch/dispatchAfterDate=200/0`, `cancelled/cancellationDate=422/0`, `noType/orderDate=422/0`
+- Latest diagnostic result: order variants `orderDate=200/5`, `dispatchAfterDate=200/5`, `dispatchByDate=200/5`, `modifiedDate=200/5`
+- Latest denominator result: `status=SUCCESS_WITH_WARNINGS`, `order_item_rows=5`, `summary_rows=5`, `denominator_status=READY`, `search_variant=orders.orderDate`
+- Latest return-rate result: `return_rate_summary_rows=34`, `customer_return_rate_populated_count=0`, `courier_return_rate_populated_count=0`
+- Latest safe outputs: `api_order_search_diagnostic.json`, `api_order_search_diagnostic.csv`
+- Decision now: denominator search is working through the orders search endpoint, but the current date window still yields zero populated return-rate rows
+
+### API Order Search Diagnostic Verified - 2026-05-28
+- Latest verified result: `status=ORDER_SEARCH_DIAGNOSTIC_READY`
+- Latest diagnostic result: `diagnostic.status=SUCCESS`, `variants_tested=8`, `successful_variants=4`, `best_variant_found=true`
+- Latest diagnostic best variant: `name=orders.orderDate`, `endpoint=/sellers/v2/orders/search`, `http_status=200`, `rows_seen=5`, `order_item_rows_extracted=5`, `sku_found_count=5`, `fsn_found_count=5`
+- Latest denominator result: `order_item_rows=5`, `summary_rows=5`, `denominator_status=READY`
+- Latest return-rate result: `return_rate_summary_rows=34`, `customer_return_rate_populated_count=0`, `courier_return_rate_populated_count=0`
+- Interpretation: the orders search denominator endpoint is working, but the small denominator sample does not overlap with the return-intelligence FSN/SKU set yet
+- Current working API data flow: `Returns API -> orderItemId -> order/shipment lookup -> SKU/FSN -> return intelligence summary`
+- Current working denominator flow: `Orders search API -> /sellers/v2/orders/search -> orderDate filter -> SKU/FSN denominator summary`
+- Next problem: overlap-aware denominator sync
+- Next Codex patch goal: add wider date-window support for denominator, add overlap diagnostics, add optional denominator modes, populate return rates only where denominator exists, keep `denominator_status` per row, do not fake return rates, do not touch the report dashboard, do not call Reports API, do not use write endpoints, and keep API P&L disabled
 
 ## Strict Rules
 - Read this context file first in every new Codex chat

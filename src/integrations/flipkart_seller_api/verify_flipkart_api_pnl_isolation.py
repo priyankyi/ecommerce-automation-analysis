@@ -49,12 +49,23 @@ def run_checks() -> dict[str, Any]:
     checks["credentials_env_not_tracked"] = _git_tracked("credentials/flipkart_api.env") is False
     checks["capability_audit_helper_exists"] = (REPO_ROOT / "run_flipkart_api_capability_audit.ps1").exists()
     checks["reports_helper_exists"] = (REPO_ROOT / "run_flipkart_api_reports_access_test.ps1").exists()
+    checks["return_join_probe_helper_exists"] = (REPO_ROOT / "run_flipkart_api_return_join_probe.ps1").exists()
+    checks["return_intelligence_helper_exists"] = (REPO_ROOT / "run_flipkart_api_return_intelligence.ps1").exists()
+    checks["return_intelligence_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/build_return_intelligence.py").exists()
+    checks["order_denominator_module_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/order_denominator.py").exists()
+    checks["order_denominator_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/build_order_denominator.py").exists()
+    checks["order_search_diagnostic_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/diagnose_order_search.py").exists()
+    checks["return_rates_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/build_return_rates.py").exists()
+    checks["order_denominator_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator.ps1").exists()
+    checks["order_denominator_wider_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_wider.ps1").exists()
+    checks["order_search_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_search_diagnostic.ps1").exists()
+    checks["return_rates_helper_exists"] = (REPO_ROOT / "run_flipkart_api_return_rates.ps1").exists()
     checks["token_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_token_diagnostic.ps1").exists()
     checks["streamlit_secrets_gitignored"] = is_gitignored(".streamlit/secrets.toml")
     checks["sqlite_schema_initializes"] = init_db().get("status") == "READY" and bool(list_tables())
     checks["no_write_action_functions_enabled"] = not _write_action_functions_found()
     checks["no_real_client_secret_found"] = not _secret_values_found()
-    checks["capability_audit_output_redacted"] = _audit_output_is_redacted()
+    checks["safe_output_files_redacted"] = _safe_output_files_redacted()
     checks["dashboard_files_not_required_by_api_app"] = not _dashboard_files_required_by_api_app()
 
     status_lines = git_short_status()
@@ -93,13 +104,36 @@ def _git_tracked(path: str) -> bool:
     return completed.returncode == 0
 
 
-def _audit_output_is_redacted() -> bool:
-    path = REPO_ROOT / "data/output/flipkart_api_pnl/flipkart_api_capability_audit.json"
-    if not path.exists():
+def _safe_output_files_redacted() -> bool:
+    output_dir = REPO_ROOT / "data/output/flipkart_api_pnl"
+    if not output_dir.exists():
         return True
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    lowered = text.lower()
-    return "client_secret" not in lowered and "access_token" not in lowered
+    safe_files = [
+        output_dir / "flipkart_api_capability_audit.json",
+        output_dir / "flipkart_return_payload_schema.json",
+        output_dir / "api_return_sample_summary.csv",
+        output_dir / "api_return_order_item_join_sample.csv",
+        output_dir / "api_return_sample_summary.json",
+        output_dir / "api_return_intelligence_detail.csv",
+        output_dir / "api_return_intelligence_summary.csv",
+        output_dir / "api_return_intelligence_summary.json",
+        output_dir / "api_order_denominator_detail.csv",
+        output_dir / "api_order_denominator_summary.csv",
+        output_dir / "api_order_denominator_summary.json",
+        output_dir / "api_order_search_diagnostic.csv",
+        output_dir / "api_order_search_diagnostic.json",
+        output_dir / "api_return_rate_summary.csv",
+        output_dir / "api_return_rate_summary.json",
+        output_dir / "api_return_rate_overlap_diagnostic.json",
+        output_dir / "api_return_rate_missing_denominator.csv",
+    ]
+    for path in safe_files:
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore").lower()
+        if any(secret in text for secret in ("client_secret", "access_token", "authorization")):
+            return False
+    return True
 
 
 def _dashboard_files_required_by_api_app() -> bool:
