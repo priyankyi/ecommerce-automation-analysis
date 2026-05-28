@@ -11,12 +11,19 @@ import pandas as pd
 import streamlit as st
 
 from src.integrations.flipkart_seller_api.config import load_config
+from src.integrations.flipkart_seller_api.monthly_sync import (
+    MONTHLY_ORDERS_DETAIL_FILENAME,
+    MONTHLY_RETURNS_DETAIL_FILENAME,
+    MONTHLY_RUN_SUMMARY_JSON_FILENAME,
+    MONTHLY_SUMMARY_FILENAME,
+)
 from src.integrations.flipkart_seller_api.orders import lookup_order_item
 
 
 PAGES = [
     "API Health",
     "API Return Intelligence Drilldown",
+    "API Monthly Control Tower",
     "Order Item Lookup",
     "API P&L",
 ]
@@ -90,6 +97,15 @@ def _safe_int(value: Any) -> int:
         return 0
 
 
+def _safe_float(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _safe_text(value: Any) -> str:
     if value is None:
         return ""
@@ -119,6 +135,16 @@ def _load_required_outputs() -> dict[str, bool]:
     return {filename: (_output_dir() / filename).exists() for filename in required_files}
 
 
+def _load_monthly_required_outputs() -> dict[str, bool]:
+    required_files = [
+        MONTHLY_ORDERS_DETAIL_FILENAME,
+        MONTHLY_RETURNS_DETAIL_FILENAME,
+        MONTHLY_SUMMARY_FILENAME,
+        MONTHLY_RUN_SUMMARY_JSON_FILENAME,
+    ]
+    return {filename: (_output_dir() / filename).exists() for filename in required_files}
+
+
 def _show_return_intelligence_help() -> None:
     st.info("Run return intelligence first.")
     st.code(
@@ -128,6 +154,11 @@ def _show_return_intelligence_help() -> None:
         ".\\run_flipkart_api_return_rates.ps1",
         language="powershell",
     )
+
+
+def _show_monthly_sync_help() -> None:
+    st.info("Run the monthly API sync first.")
+    st.code(".\\run_flipkart_api_monthly_sync.ps1", language="powershell")
 
 
 def _contains_text(frame: pd.DataFrame, column: str, text: str) -> pd.Series:
@@ -201,6 +232,22 @@ def _display_rate_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return display_frame
 
 
+def _display_monthly_rate_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    display_frame = frame.copy()
+    for column in ("customer_return_rate", "courier_return_rate", "total_return_rate"):
+        if column in display_frame.columns:
+            display_frame[column] = display_frame[column].astype("object")
+            for index, row in display_frame.iterrows():
+                value = row.get(column)
+                if value in (None, "") or _safe_text(row.get("denominator_status")).upper() == "MISSING_DENOMINATOR":
+                    display_frame.at[index, column] = ""
+                else:
+                    display_frame.at[index, column] = _format_percentage(value)
+    return display_frame
+
+
 def _prepare_display_frame(frame: pd.DataFrame, string_columns: list[str] | None = None) -> pd.DataFrame:
     if frame.empty:
         return frame
@@ -218,6 +265,289 @@ def _find_order_lookup_detail(order_item_id: str) -> pd.DataFrame:
         return pd.DataFrame()
     matches = frame[frame["order_item_id"].fillna("").astype(str) == order_item_id].copy()
     return matches
+
+
+def _load_monthly_frame(filename: str) -> pd.DataFrame:
+    return _load_csv_frame(filename)
+
+
+def _load_monthly_json() -> dict[str, Any] | None:
+    return _safe_json_load(_output_dir() / MONTHLY_RUN_SUMMARY_JSON_FILENAME)
+
+
+def _monthly_filter_series(frame: pd.DataFrame, column: str, text: str) -> pd.Series:
+    if frame.empty or column not in frame.columns or not text:
+        return pd.Series([True] * len(frame), index=frame.index)
+    return frame[column].fillna("").astype(str).str.contains(text, case=False, na=False)
+
+
+def _apply_monthly_summary_filters(
+    frame: pd.DataFrame,
+    fsn_search: str,
+    sku_search: str,
+    title_search: str,
+    customer_risk_filter: list[str],
+    courier_risk_filter: list[str],
+    suggested_action_filter: list[str],
+    denominator_status_filter: list[str],
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    filtered = frame.copy()
+    if fsn_search:
+        filtered = filtered[_monthly_filter_series(filtered, "fsn", fsn_search)]
+    if sku_search:
+        filtered = filtered[_monthly_filter_series(filtered, "sku", sku_search)]
+    if title_search:
+        filtered = filtered[_monthly_filter_series(filtered, "product_title", title_search)]
+    if customer_risk_filter and "customer_return_risk_level" in filtered.columns:
+        filtered = filtered[filtered["customer_return_risk_level"].fillna("").astype(str).isin(customer_risk_filter)]
+    if courier_risk_filter and "courier_return_risk_level" in filtered.columns:
+        filtered = filtered[filtered["courier_return_risk_level"].fillna("").astype(str).isin(courier_risk_filter)]
+    if suggested_action_filter and "suggested_action" in filtered.columns:
+        filtered = filtered[filtered["suggested_action"].fillna("").astype(str).isin(suggested_action_filter)]
+    if denominator_status_filter and "denominator_status" in filtered.columns:
+        filtered = filtered[filtered["denominator_status"].fillna("").astype(str).isin(denominator_status_filter)]
+    return filtered
+
+
+def _render_monthly_status_cards(run_summary: dict[str, Any] | None, summary_frame: pd.DataFrame) -> None:
+    total_order_qty = _safe_float(summary_frame["ordered_qty"].fillna(0).sum()) if "ordered_qty" in summary_frame.columns and not summary_frame.empty else 0.0
+    customer_return_qty = _safe_float(summary_frame["customer_return_qty"].fillna(0).sum()) if "customer_return_qty" in summary_frame.columns and not summary_frame.empty else 0.0
+    courier_return_qty = _safe_float(summary_frame["courier_return_qty"].fillna(0).sum()) if "courier_return_qty" in summary_frame.columns and not summary_frame.empty else 0.0
+    total_return_qty = _safe_float(summary_frame["total_return_qty"].fillna(0).sum()) if "total_return_qty" in summary_frame.columns and not summary_frame.empty else 0.0
+    populated_rate_count = _safe_int((run_summary or {}).get("customer_return_rate_populated_count"))
+    missing_denominator_rows = _safe_int((run_summary or {}).get("missing_denominator_rows"))
+    critical_customer_count = 0
+    high_courier_count = 0
+    if not summary_frame.empty:
+        if "customer_return_risk_level" in summary_frame.columns:
+            critical_customer_count = int(summary_frame["customer_return_risk_level"].fillna("").astype(str).eq("Critical Customer Return Risk").sum())
+        if "courier_return_risk_level" in summary_frame.columns:
+            high_courier_count = int(summary_frame["courier_return_risk_level"].fillna("").astype(str).eq("High Courier/Logistics Risk").sum())
+
+    cols = st.columns(7)
+    cols[0].metric("Total order qty", f"{total_order_qty:.0f}")
+    cols[1].metric("Customer return qty", f"{customer_return_qty:.0f}")
+    cols[2].metric("Courier return qty", f"{courier_return_qty:.0f}")
+    cols[3].metric("Total return qty", f"{total_return_qty:.0f}")
+    cols[4].metric("Customer rate populated", str(populated_rate_count))
+    cols[5].metric("Missing denominator rows", str(missing_denominator_rows))
+    cols[6].metric("Critical / High risk FSNs", f"{critical_customer_count} / {high_courier_count}")
+
+
+def _render_monthly_drilldown(summary_frame: pd.DataFrame, orders_frame: pd.DataFrame, returns_frame: pd.DataFrame) -> None:
+    if summary_frame.empty:
+        st.info("No summary rows available for drilldown.")
+        return
+
+    display_options = []
+    option_map: dict[str, int] = {}
+    for index, row in summary_frame.reset_index(drop=True).iterrows():
+        label = f"{_safe_text(row.get('fsn'))} | {_safe_text(row.get('sku'))} | {_safe_text(row.get('product_title'))}"
+        display_options.append(label)
+        option_map[label] = index
+
+    selected_label = st.selectbox("Select FSN/SKU", display_options, key="api_monthly_control_tower_selected_row")
+    selected_row = summary_frame.reset_index(drop=True).iloc[option_map[selected_label]]
+    selected_fsn = _safe_text(selected_row.get("fsn"))
+    selected_sku = _safe_text(selected_row.get("sku"))
+
+    st.subheader("Decision Explanation")
+    st.write(_safe_text(selected_row.get("suggested_action")) or "No suggested action available.")
+    st.caption(_safe_text(selected_row.get("action_reason")))
+
+    missing_flags = pd.DataFrame(
+        [
+            {
+                "flag": "COGS missing",
+                "status": _safe_text(selected_row.get("cogs_status")) or "COGS_PENDING",
+            },
+            {
+                "flag": "Google demand missing",
+                "status": _safe_text(selected_row.get("google_demand_status")) or "GOOGLE_DEMAND_PENDING",
+            },
+            {
+                "flag": "Reports API blocked",
+                "status": _safe_text(selected_row.get("pnl_status")) or "PNL_UNAVAILABLE_REPORTS_API_BLOCKED",
+            },
+            {
+                "flag": "Denominator status",
+                "status": _safe_text(selected_row.get("denominator_status")) or "MISSING_DENOMINATOR",
+            },
+        ]
+    )
+    st.dataframe(missing_flags, use_container_width=True, hide_index=True)
+
+    order_matches = pd.DataFrame()
+    if not orders_frame.empty and {"fsn", "sku"}.issubset(orders_frame.columns):
+        order_matches = orders_frame[
+            orders_frame["fsn"].fillna("").astype(str).eq(selected_fsn)
+            & orders_frame["sku"].fillna("").astype(str).eq(selected_sku)
+        ].copy()
+
+    return_matches = pd.DataFrame()
+    if not returns_frame.empty and {"fsn", "sku"}.issubset(returns_frame.columns):
+        return_matches = returns_frame[
+            returns_frame["fsn"].fillna("").astype(str).eq(selected_fsn)
+            & returns_frame["sku"].fillna("").astype(str).eq(selected_sku)
+        ].copy()
+
+    st.subheader("Orders For Selected FSN/SKU")
+    if order_matches.empty:
+        st.info("No matching orders found in the monthly order detail file.")
+    else:
+        order_columns = [
+            "order_item_id",
+            "order_id",
+            "shipment_id",
+            "sku",
+            "fsn",
+            "listing_id",
+            "product_title",
+            "order_date",
+            "order_status",
+            "shipment_status",
+            "quantity",
+            "selling_price",
+            "total_price",
+            "courier_return",
+        ]
+        existing_order_columns = [column for column in order_columns if column in order_matches.columns]
+        st.dataframe(_prepare_display_frame(order_matches[existing_order_columns], string_columns=existing_order_columns), use_container_width=True)
+
+    st.subheader("Returns For Selected FSN/SKU")
+    if return_matches.empty:
+        st.info("No matching returns found in the monthly return detail file.")
+    else:
+        return_columns = [
+            "return_source",
+            "return_id",
+            "order_item_id",
+            "order_id",
+            "return_reason",
+            "return_sub_reason",
+            "comments",
+            "comments_present",
+            "return_status",
+            "created_at",
+            "modified_at",
+            "completed_at",
+            "tracking_id",
+            "join_status",
+        ]
+        existing_return_columns = [column for column in return_columns if column in return_matches.columns]
+        st.dataframe(_prepare_display_frame(return_matches[existing_return_columns], string_columns=existing_return_columns), use_container_width=True)
+
+    st.caption(
+        "Customer return rate = product/listing/QC risk. Courier return rate = logistics/RTO risk. "
+        "Total return rate = operational pressure only. COGS and Google demand are not from Flipkart API and must be joined later."
+    )
+
+
+def _render_monthly_control_tower() -> None:
+    st.subheader("API Monthly Control Tower")
+    monthly_flags = _load_monthly_required_outputs()
+    run_summary = _load_monthly_json()
+    orders_frame = _load_monthly_frame(MONTHLY_ORDERS_DETAIL_FILENAME)
+    returns_frame = _load_monthly_frame(MONTHLY_RETURNS_DETAIL_FILENAME)
+    summary_frame = _load_monthly_frame(MONTHLY_SUMMARY_FILENAME)
+
+    if not all(monthly_flags.values()):
+        _show_monthly_sync_help()
+        st.caption("Monthly outputs missing: " + ", ".join(sorted(name for name, exists in monthly_flags.items() if not exists)))
+        return
+
+    st.caption(
+        f"date_from: {_safe_text((run_summary or {}).get('date_from'))} | "
+        f"date_to: {_safe_text((run_summary or {}).get('date_to'))} | "
+        f"last sync time: {_safe_text((run_summary or {}).get('calculated_at') or (run_summary or {}).get('generated_at'))} | "
+        f"order rows: {_safe_int((run_summary or {}).get('order_rows'))} | "
+        f"return rows: {_safe_int((run_summary or {}).get('return_rows'))} | "
+        f"summary rows: {_safe_int((run_summary or {}).get('summary_rows'))}"
+    )
+    st.info("P&L status = disabled / Reports API blocked | COGS status = pending/manual | Google demand status = pending/API/cache later")
+
+    _render_monthly_status_cards(run_summary, summary_frame)
+
+    fsn_search = st.text_input("FSN search", key="api_monthly_fsn_search")
+    sku_search = st.text_input("SKU search", key="api_monthly_sku_search")
+    title_search = st.text_input("Product title search", key="api_monthly_title_search")
+
+    customer_risk_options = sorted({ _safe_text(value) for value in (summary_frame.get("customer_return_risk_level") if "customer_return_risk_level" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
+    courier_risk_options = sorted({ _safe_text(value) for value in (summary_frame.get("courier_return_risk_level") if "courier_return_risk_level" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
+    action_options = sorted({ _safe_text(value) for value in (summary_frame.get("suggested_action") if "suggested_action" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
+    denominator_options = sorted({ _safe_text(value) for value in (summary_frame.get("denominator_status") if "denominator_status" in summary_frame.columns else pd.Series(dtype=str)).dropna().unique() if _safe_text(value) })
+
+    customer_risk_filter = st.multiselect("Customer return risk filter", customer_risk_options, default=customer_risk_options, key="api_monthly_customer_risk_filter") if customer_risk_options else []
+    courier_risk_filter = st.multiselect("Courier return risk filter", courier_risk_options, default=courier_risk_options, key="api_monthly_courier_risk_filter") if courier_risk_options else []
+    suggested_action_filter = st.multiselect("Suggested action filter", action_options, default=action_options, key="api_monthly_suggested_action_filter") if action_options else []
+    denominator_status_filter = st.multiselect("Denominator status filter", denominator_options, default=denominator_options, key="api_monthly_denominator_status_filter") if denominator_options else []
+
+    filtered_summary = _apply_monthly_summary_filters(
+        summary_frame,
+        fsn_search=fsn_search,
+        sku_search=sku_search,
+        title_search=title_search,
+        customer_risk_filter=customer_risk_filter,
+        courier_risk_filter=courier_risk_filter,
+        suggested_action_filter=suggested_action_filter,
+        denominator_status_filter=denominator_status_filter,
+    )
+
+    st.subheader("FSN/SKU Monthly Summary")
+    if filtered_summary.empty:
+        st.info("No summary rows match the current filters.")
+    else:
+        summary_columns = [
+            "fsn",
+            "sku",
+            "product_title",
+            "ordered_qty",
+            "delivered_or_fulfilled_qty",
+            "customer_return_qty",
+            "courier_return_qty",
+            "customer_return_rate",
+            "courier_return_rate",
+            "total_return_rate",
+            "customer_return_risk_level",
+            "courier_return_risk_level",
+            "total_return_pressure_level",
+            "cogs_status",
+            "google_demand_status",
+            "pnl_status",
+            "suggested_action",
+            "action_reason",
+            "top_customer_return_reason",
+            "top_courier_return_reason",
+            "comments_count",
+        ]
+        existing_summary_columns = [column for column in summary_columns if column in filtered_summary.columns]
+        st.dataframe(
+            _display_monthly_rate_frame(
+                _prepare_display_frame(
+                    filtered_summary[existing_summary_columns],
+                    string_columns=[
+                        "fsn",
+                        "sku",
+                        "product_title",
+                        "customer_return_risk_level",
+                        "courier_return_risk_level",
+                        "total_return_pressure_level",
+                        "cogs_status",
+                        "google_demand_status",
+                        "pnl_status",
+                        "suggested_action",
+                        "action_reason",
+                        "top_customer_return_reason",
+                        "top_courier_return_reason",
+                    ],
+                )
+            ),
+            use_container_width=True,
+        )
+
+    _render_monthly_drilldown(filtered_summary if not filtered_summary.empty else summary_frame, orders_frame, returns_frame)
 
 
 def _render_missing_output_help_if_needed() -> None:
@@ -593,8 +923,6 @@ def main() -> None:
     page = st.sidebar.radio("Page", PAGES)
     st.sidebar.write(config.public_summary())
 
-    _render_missing_output_help_if_needed()
-
     audit_path = _output_dir() / AUDIT_FILENAME
     summary_json_path = _output_dir() / RETURN_SUMMARY_JSON_FILENAME
     order_search_diagnostic_path = _output_dir() / ORDER_SEARCH_DIAGNOSTIC_FILENAME
@@ -615,6 +943,7 @@ def main() -> None:
     sku_targeted_diagnostic_frame = _load_csv_frame(SKU_TARGETED_DIAGNOSTIC_CSV_FILENAME)
 
     if page == "API Health":
+        _render_missing_output_help_if_needed()
         st.subheader("Token and endpoint health")
         if not audit:
             st.info("Run the capability audit first to populate health status.")
@@ -635,6 +964,7 @@ def main() -> None:
         st.caption(f"Audit file: {AUDIT_FILENAME}")
 
     elif page == "API Return Intelligence Drilldown":
+        _render_missing_output_help_if_needed()
         st.subheader("API Return Intelligence Drilldown")
         _render_return_intelligence_drilldown(
             detail_frame=detail_frame,
@@ -649,7 +979,11 @@ def main() -> None:
             sku_targeted_diagnostic=sku_targeted_diagnostic,
         )
 
+    elif page == "API Monthly Control Tower":
+        _render_monthly_control_tower()
+
     elif page == "Order Item Lookup":
+        _render_missing_output_help_if_needed()
         _render_order_item_lookup()
 
     else:

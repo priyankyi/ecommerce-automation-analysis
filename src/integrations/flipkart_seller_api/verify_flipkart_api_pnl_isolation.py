@@ -37,6 +37,9 @@ def run_checks() -> dict[str, Any]:
     checks["order_denominator_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/build_order_denominator.py").exists()
     checks["order_search_diagnostic_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/diagnose_order_search.py").exists()
     checks["return_rates_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/build_return_rates.py").exists()
+    checks["monthly_sync_module_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/monthly_sync.py").exists()
+    checks["monthly_sync_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/run_monthly_sync.py").exists()
+    checks["monthly_sync_helper_exists"] = (REPO_ROOT / "run_flipkart_api_monthly_sync.ps1").exists()
     checks["order_denominator_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator.ps1").exists()
     checks["order_denominator_wider_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_wider.ps1").exists()
     checks["order_denominator_sku_targeted_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_sku_targeted.ps1").exists()
@@ -46,6 +49,7 @@ def run_checks() -> dict[str, Any]:
     checks["no_write_action_functions_enabled"] = not _write_action_functions_found(integration_root)
     checks["no_real_client_secret_found"] = not _secret_values_found()
     checks["safe_output_files_redacted"] = _safe_output_files_redacted()
+    checks["monthly_sync_does_not_call_reports_api"] = _monthly_sync_does_not_call_reports_api()
     checks["dashboard_files_not_required_by_api_app"] = not _dashboard_files_required_by_api_app(app_text, integration_root)
     checks["streamlit_app_imports_isolated"] = _streamlit_app_imports_isolated(app_text)
     checks["order_item_lookup_is_read_only"] = _order_item_lookup_is_read_only(app_text)
@@ -103,6 +107,11 @@ def _safe_output_files_redacted() -> bool:
         output_dir / "api_return_rate_summary.json",
         output_dir / "api_return_rate_overlap_diagnostic.json",
         output_dir / "api_return_rate_missing_denominator.csv",
+        output_dir / "api_monthly_orders_detail.csv",
+        output_dir / "api_monthly_returns_detail.csv",
+        output_dir / "api_monthly_fsn_sku_summary.csv",
+        output_dir / "api_monthly_fsn_sku_summary.json",
+        output_dir / "api_monthly_sync_run_summary.json",
     ]
     for path in safe_files:
         if not path.exists():
@@ -169,6 +178,14 @@ def _order_item_lookup_is_read_only(app_text: str) -> bool:
     if any(word in text for word in ("lookup_order(", "lookup_shipment(", "update_price", "update_inventory", "return_action", "dispatch", "manifest")):
         return False
     return True
+
+
+def _monthly_sync_does_not_call_reports_api() -> bool:
+    monthly_sync_text = _read_text(REPO_ROOT / "src/integrations/flipkart_seller_api/monthly_sync.py").lower()
+    if not monthly_sync_text:
+        return False
+    forbidden_markers = ("/sellers/v2/reports", "/reports/", "fetch_report", "profit_loss_report", "settlement_report")
+    return not any(marker in monthly_sync_text for marker in forbidden_markers)
 
 
 def _write_action_functions_found(integration_root: Path) -> bool:

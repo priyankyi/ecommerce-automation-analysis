@@ -1063,17 +1063,18 @@ Split the current order-item explorer into two clean layers so the team gets one
 - `Reports Access Test`: explicit-only Reports API probe; P&L remains disabled until access is proven and blocked reports should surface as `BLOCKED` or `UNAVAILABLE`
 - `Live Order / Order Item Lookup`: read-only lookup only when an ID is supplied
 - `FSN/SKU Return Intelligence`: use cached returns/order/listing rows to calculate customer/courier return rates and join by `orderItemId`
+- `Monthly API Control Tower`: date-range sync, monthly FSN/SKU summary, drilldown, denominator status, and missing COGS / demand / P&L labels
 - `Listing / Inventory Live Check`: read-only listing lookup only when SKU is supplied
 - `API P&L Ledger`: disabled until Reports API access passes
 
 ### Next Patch Plan
-1. Cap capability-audit sample storage and processing to `--max-results`
-2. Mark Reports API as `BLOCKED` or `UNAVAILABLE` when all tested report types fail
-3. Build a read-only `orderItemId` join probe for shipment/order/listing field detection
-4. Build the first FSN/SKU Return Intelligence backend with source counts and comments/reasons tables
-5. Keep listing and order/shipment probes opt-in through supplied SKU/order item ID
-6. Keep Reports API checks behind `--include-reports`
-7. Add or update Streamlit API Health and Capability Audit panels to read safe summaries from SQLite/output
+1. Build the date-range monthly sync backend with capped pages and safe local outputs only
+2. Join customer and courier returns to order items through `orderItemId`
+3. Build the FSN/SKU monthly summary and drilldown with explicit missing-denominator handling
+4. Add first-pass ad/action recommendations without hallucinating missing COGS, Google demand, or P&L
+5. Add the Streamlit Monthly API Control Tower page that reads SQLite/cache and safe CSV/JSON outputs only
+6. Keep Reports API checks behind `--include-reports` and keep API P&L disabled while blocked
+7. Preserve the read-only lookup and capability-audit pages as lightweight supporting tools
 8. Run compile, no-credential audit, tiny credential audit if local env is present, isolation verifier, and repo safety
 
 ### Exact Files To Modify Next
@@ -1143,7 +1144,7 @@ python -m src.safety.check_repo_safety
 - Tested report types: `profit_loss_report`, `settled_transaction_ledger`, `sales_ledger`, `orders_report`, `returns_report`, `gst_returns_report`, `commission_invoice_report`, `commission_invoice_transaction_report`
 - Decision: do not build API P&L yet
 - `safe_to_build_pnl=false`
-- Build path now: Flipkart API Live Ops + Return Intelligence
+- Build path now: Flipkart API Monthly Sync v1
 - Core join logic: `returns.orderItemId -> order/shipment API -> SKU/FSN/listing data -> FSN/SKU return intelligence`
 - Business rule: customer return is product/listing/QC risk
 - Business rule: courier return is logistics/RTO/delivery/RTO risk
@@ -1289,6 +1290,43 @@ python -m src.safety.check_repo_safety
 - Validation completed: `py_compile=PASS`, `sku_targeted_denominator=PASS_WITH_WARNINGS`, `return_rates=PASS_WITH_WARNINGS`, `isolation=PASS`, `safety=PASS`
 - Decision unchanged: `safe_to_build_pnl=false`
 - Interpretation: sku-targeted queries were safe and read-only, but they did not improve overlap beyond the existing 5 matched return rows
+
+### API Return Intelligence Drilldown Next - 2026-05-28
+- Latest verified result: `status=SUCCESS_WITH_WARNINGS`
+- Latest denominator result: `mode=sku-targeted`, `lookback_days=60`, `max_skus=20`, `sku_count_requested=20`, `sku_count_tested=10`, `sku_success_count=10`, `sku_no_rows_count=0`, `sku_error_count=0`, `order_item_rows=21`, `summary_rows=20`, `wider_mode_order_rows=21`, `sku_targeted_order_rows=21`
+- Latest overlap result: `overlap_before=5`, `overlap_after=5`, `populated_rate_rows=5`, `missing_denominator_return_rows=29`
+- Latest return-rate result: `customer_return_rate_populated_count=5`, `courier_return_rate_populated_count=5`
+- Interpretation: SKU-targeted denominator sync is safe and working technically, but it did not improve overlap beyond 5 matching rows
+- Business position: return comments/reasons by FSN/SKU are ready, customer/courier return counts by FSN/SKU are ready, return % is only partially available where API denominator exists, missing denominator rows must be clearly labeled, and P&L remains disabled because Reports API is blocked
+- Decision: do not spend more time on denominator search right now
+- Next build goal: Streamlit operational drilldown with FSN/SKU search, Order Item ID search, customer vs courier return table, visible comments/reasons, return % only when `denominator_status = READY`, missing denominator warning, no API calls on page load, read safe local output files first, optional manual lookup button for a single Order Item ID, no write endpoints, no Reports API, and no current dashboard changes
+
+### API Return Intelligence Drilldown Fixed - 2026-05-28
+- Latest browser-verified result: `API Return Intelligence Drilldown` renders without traceback
+- Latest browser-verified result: `Order Item Lookup` renders cleanly
+- Latest browser-verified result: status cards, filters, summary table, detail table, and missing-denominator section all render successfully
+- Fix applied: percentage display fields were normalized before rendering so pandas float/string assignment no longer crashes the drilldown table
+- Fix applied: large ID fields such as `return_id` and `order_item_id` were normalized to safe string/object display types so Streamlit/Arrow no longer crashes on the detail table
+- Current app state: operational return investigation is usable, P&L remains disabled because Reports API is blocked, and return percentage remains partial because denominator coverage is low
+- Next small UX improvement: prefill `Order Item Lookup` with a sample `order_item_id` read from `data/output/flipkart_api_pnl/api_return_intelligence_detail.csv` when available, but still require the user to click `Lookup` before any live API call
+- Guard rails: do not call API on page load, do not expose token/secret/auth header/raw payload/customer name/address/phone, do not touch the current report-based dashboard, and do not call Reports API
+
+### API Monthly Sync v1 - 2026-05-28
+- Status: `VERIFIED_WITH_WARNINGS`
+- Verified prerequisites: Flipkart OAuth token works with `Seller_Api` scope, customer returns API works, courier returns API works, return payload includes `orderItemId`, return reason, return sub-reason, and comments, `orderItemId` join works to extract SKU, FSN, and `listingId`, and `/sellers/v2/orders/search` works with `orderDate` filter
+- Reports API remains blocked/unavailable, so API P&L must stay disabled
+- Target flow: selected date range -> orders search API -> customer returns API -> courier returns API -> `orderItemId` join -> SQLite/cache + safe CSV/JSON outputs -> FSN/SKU monthly summary -> Streamlit Monthly API Control Tower page
+- Denominator rule: do not use all placed orders blindly; prefer delivered/fulfilled quantity when status allows, keep ordered and cancelled quantities separately, and set `denominator_status` to `PARTIAL` or `MISSING_DENOMINATOR` when delivered denominator cannot be confidently determined
+- Rate rules: `Customer_Return_Rate = customer_return_qty / delivered_or_fulfilled_qty`, `Courier_Return_Rate = courier_return_qty / delivered_or_fulfilled_qty`, and `Total_Return_Rate = total_return_qty / delivered_or_fulfilled_qty`
+- Business rules: customer return rate is product/listing/QC risk, courier return rate is logistics/RTO/delivery risk, total return rate is operational pressure only, missing COGS means `Fill COGS First`, missing Google demand means `Demand Pending`, and blocked P&L must be labeled `P&L unavailable`
+- Recommendation rules: do not recommend scaling ads if customer return risk is critical, and do not block product/listing because of courier return alone
+- Hard constraints: no Reports API calls, no write/action endpoints, no update to listings/inventory/price/returns/shipments/invoices/labels/manifests/dispatch, no Google Sheets writes, no Google Ads changes in this patch, no raw payload or secret/token printing, and cap pages and rows
+- Storage rule: use SQLite and safe local CSV/JSON outputs only
+- Latest verified result: `status=SUCCESS_WITH_WARNINGS`, `date_from=2026-05-01`, `date_to=2026-05-31`, `order_rows=20`, `return_rows=50`, `customer_return_rows=25`, `courier_return_rows=25`, `joined_return_rows=50`, `summary_rows=25`
+- Latest verified result: `customer_return_rate_populated_count=25`, `courier_return_rate_populated_count=25`, `missing_denominator_rows=10`, `cogs_pending_count=25`, `google_demand_pending_count=25`, `pnl_unavailable_count=25`
+- Safe output files written: `data/output/flipkart_api_pnl/api_monthly_orders_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_returns_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.json`, `data/output/flipkart_api_pnl/api_monthly_sync_run_summary.json`
+- New isolated files added: `src/integrations/flipkart_seller_api/monthly_sync.py`, `src/integrations/flipkart_seller_api/run_monthly_sync.py`, `run_flipkart_api_monthly_sync.ps1`
+- Validation completed: `py_compile=PASS`, `monthly_sync=SUCCESS_WITH_WARNINGS`, `isolation=PASS`, `safety=PASS`
 
 ## Strict Rules
 - Read this context file first in every new Codex chat
