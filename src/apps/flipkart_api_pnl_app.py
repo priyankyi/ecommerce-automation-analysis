@@ -174,14 +174,30 @@ def _display_rate_frame(frame: pd.DataFrame) -> pd.DataFrame:
 
     display_frame = frame.copy()
     rate_columns = ["customer_return_rate", "courier_return_rate", "total_return_rate"]
+    for column in rate_columns:
+        if column in display_frame.columns:
+            display_frame[column] = display_frame[column].astype("object")
     for index, row in display_frame.iterrows():
         denominator_status = _safe_text(row.get("denominator_status")).upper()
         for column in rate_columns:
+            if column not in display_frame.columns:
+                continue
             value = row.get(column)
             if denominator_status == "MISSING_DENOMINATOR" or value in (None, ""):
                 display_frame.at[index, column] = ""
             else:
                 display_frame.at[index, column] = _format_percentage(value)
+    return display_frame
+
+
+def _prepare_display_frame(frame: pd.DataFrame, string_columns: list[str] | None = None) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+
+    display_frame = frame.copy()
+    for column in string_columns or []:
+        if column in display_frame.columns:
+            display_frame[column] = display_frame[column].fillna("").astype(str)
     return display_frame
 
 
@@ -367,7 +383,12 @@ def _render_return_intelligence_drilldown(
             "sample_comment_available",
         ]
         existing_summary_columns = [column for column in summary_columns if column in filtered_summary.columns]
-        display_summary = _display_rate_frame(filtered_summary[existing_summary_columns])
+        display_summary = _display_rate_frame(
+            _prepare_display_frame(
+                filtered_summary[existing_summary_columns],
+                string_columns=["fsn", "sku", "product_title", "denominator_status", "top_customer_return_reason", "top_courier_return_reason"],
+            )
+        )
         if "denominator_status" in display_summary.columns:
             display_summary.loc[display_summary["denominator_status"].fillna("").astype(str).eq("MISSING_DENOMINATOR"), "denominator_status"] = "MISSING_DENOMINATOR"
         st.dataframe(display_summary, use_container_width=True)
@@ -397,7 +418,29 @@ def _render_return_intelligence_drilldown(
             "join_status",
         ]
         existing_detail_columns = [column for column in detail_columns if column in filtered_detail.columns]
-        st.dataframe(filtered_detail[existing_detail_columns], use_container_width=True)
+        display_detail = _prepare_display_frame(
+            filtered_detail[existing_detail_columns],
+            string_columns=[
+                "return_source",
+                "return_id",
+                "order_item_id",
+                "order_id",
+                "sku",
+                "fsn",
+                "listing_id",
+                "product_title",
+                "return_reason",
+                "return_sub_reason",
+                "comments",
+                "return_status",
+                "order_status",
+                "shipment_status",
+                "created_at",
+                "modified_at",
+                "join_status",
+            ],
+        )
+        st.dataframe(display_detail, use_container_width=True)
 
     st.subheader("Missing Denominator Table")
     if missing_denominator_frame.empty:
@@ -414,7 +457,13 @@ def _render_return_intelligence_drilldown(
             "top_courier_return_reason",
         ]
         existing_missing_columns = [column for column in missing_columns if column in missing_denominator_frame.columns]
-        st.dataframe(missing_denominator_frame[existing_missing_columns], use_container_width=True)
+        st.dataframe(
+            _prepare_display_frame(
+                missing_denominator_frame[existing_missing_columns],
+                string_columns=["fsn", "sku", "denominator_status", "top_customer_return_reason", "top_courier_return_reason"],
+            ),
+            use_container_width=True,
+        )
 
     st.caption(
         "Run helpers: "
@@ -488,7 +537,13 @@ def _render_order_item_lookup() -> None:
                 "modified_at",
             ]
             existing_local_columns = [column for column in local_columns if column in local_detail.columns]
-            st.dataframe(local_detail[existing_local_columns], use_container_width=True)
+            st.dataframe(
+                _prepare_display_frame(
+                    local_detail[existing_local_columns],
+                    string_columns=["return_source", "return_reason", "return_sub_reason", "comments", "return_status", "created_at", "modified_at"],
+                ),
+                use_container_width=True,
+            )
 
 
 def main() -> None:
