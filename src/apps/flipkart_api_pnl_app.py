@@ -320,8 +320,12 @@ def _render_monthly_status_cards(run_summary: dict[str, Any] | None, summary_fra
     customer_return_qty = _safe_float(summary_frame["customer_return_qty"].fillna(0).sum()) if "customer_return_qty" in summary_frame.columns and not summary_frame.empty else 0.0
     courier_return_qty = _safe_float(summary_frame["courier_return_qty"].fillna(0).sum()) if "courier_return_qty" in summary_frame.columns and not summary_frame.empty else 0.0
     total_return_qty = _safe_float(summary_frame["total_return_qty"].fillna(0).sum()) if "total_return_qty" in summary_frame.columns and not summary_frame.empty else 0.0
-    populated_rate_count = _safe_int((run_summary or {}).get("customer_return_rate_populated_count"))
-    missing_denominator_rows = _safe_int((run_summary or {}).get("missing_denominator_rows"))
+    denominator_metrics = (run_summary or {}).get("denominator_metrics") or {}
+    populated_rate_count = _safe_int((run_summary or {}).get("customer_return_rate_populated_count") or denominator_metrics.get("customer_return_rate_populated_count"))
+    courier_populated_rate_count = _safe_int((run_summary or {}).get("courier_return_rate_populated_count") or denominator_metrics.get("courier_return_rate_populated_count"))
+    ready_denominator_rows = _safe_int((run_summary or {}).get("ready_denominator_summary_rows") or denominator_metrics.get("ready_denominator_summary_rows"))
+    partial_denominator_rows = _safe_int((run_summary or {}).get("partial_denominator_summary_rows") or denominator_metrics.get("partial_denominator_summary_rows"))
+    missing_denominator_rows = _safe_int((run_summary or {}).get("missing_denominator_summary_rows") or (run_summary or {}).get("missing_denominator_rows") or denominator_metrics.get("missing_denominator_summary_rows"))
     critical_customer_count = 0
     high_courier_count = 0
     if not summary_frame.empty:
@@ -330,14 +334,21 @@ def _render_monthly_status_cards(run_summary: dict[str, Any] | None, summary_fra
         if "courier_return_risk_level" in summary_frame.columns:
             high_courier_count = int(summary_frame["courier_return_risk_level"].fillna("").astype(str).eq("High Courier/Logistics Risk").sum())
 
-    cols = st.columns(7)
+    cols = st.columns(10)
     cols[0].metric("Total order qty", f"{total_order_qty:.0f}")
     cols[1].metric("Customer return qty", f"{customer_return_qty:.0f}")
     cols[2].metric("Courier return qty", f"{courier_return_qty:.0f}")
     cols[3].metric("Total return qty", f"{total_return_qty:.0f}")
     cols[4].metric("Customer rate populated", str(populated_rate_count))
-    cols[5].metric("Missing denominator rows", str(missing_denominator_rows))
-    cols[6].metric("Critical / High risk FSNs", f"{critical_customer_count} / {high_courier_count}")
+    cols[5].metric("Courier rate populated", str(courier_populated_rate_count))
+    cols[6].metric("Ready denominator rows", str(ready_denominator_rows))
+    cols[7].metric("Partial denominator rows", str(partial_denominator_rows))
+    cols[8].metric("Missing denominator rows", str(missing_denominator_rows))
+    cols[9].metric("Critical / High risk FSNs", f"{critical_customer_count} / {high_courier_count}")
+
+    denominator_distribution = denominator_metrics.get("denominator_status_distribution") or (run_summary or {}).get("denominator_status_distribution") or {}
+    if denominator_distribution:
+        st.caption(f"Denominator status distribution: {json.dumps(denominator_distribution, sort_keys=True)}")
 
 
 def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None:
@@ -347,35 +358,39 @@ def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None
     pagination = run_summary.get("pagination_diagnostics") or {}
     joins = run_summary.get("join_diagnostics") or {}
     join_cache = run_summary.get("join_cache") or {}
+    denominator_metrics = run_summary.get("denominator_metrics") or {}
     completeness_status = _safe_text(run_summary.get("completeness_status")) or "PARTIAL_UNKNOWN"
     caps_reached = any(
         bool(pagination.get(key))
         for key in ("order_cap_reached", "customer_return_cap_reached", "courier_return_cap_reached")
     )
-    status_cols = st.columns(10)
+    status_cols = st.columns(11)
     status_cols[0].metric("Completeness", completeness_status)
-    status_cols[1].metric("Order pages fetched", str(_safe_int(pagination.get("order_pages_fetched"))))
-    status_cols[2].metric("Order rows fetched", str(_safe_int(pagination.get("order_rows_fetched"))))
-    status_cols[3].metric("Customer return pages", str(_safe_int(pagination.get("customer_return_pages_fetched"))))
-    status_cols[4].metric("Courier return pages", str(_safe_int(pagination.get("courier_return_pages_fetched"))))
-    status_cols[5].metric("Caps reached", _bool_text(caps_reached))
-    status_cols[6].metric("Join cap reached", _bool_text(joins.get("join_cap_reached")))
-    status_cols[7].metric("Join cache hits", str(_safe_int(join_cache.get("cache_hit_count"))))
-    status_cols[8].metric("Join required", str(_safe_int(joins.get("distinct_order_item_join_required"))))
-    status_cols[9].metric("Join completed", str(_safe_int(joins.get("distinct_order_item_join_completed"))))
+    status_cols[1].metric("Order stop", _safe_text(run_summary.get("order_pagination_stop_reason")) or _safe_text(pagination.get("order_pagination_stop_reason")))
+    status_cols[2].metric("Order HTTP", str(_safe_int(run_summary.get("order_last_http_status") or pagination.get("order_last_http_status"))))
+    status_cols[3].metric("Customer stop", _safe_text(run_summary.get("customer_return_pagination_stop_reason")) or _safe_text(pagination.get("customer_return_pagination_stop_reason")))
+    status_cols[4].metric("Customer HTTP", str(_safe_int(run_summary.get("customer_return_last_http_status") or pagination.get("customer_return_last_http_status"))))
+    status_cols[5].metric("Courier stop", _safe_text(run_summary.get("courier_return_pagination_stop_reason")) or _safe_text(pagination.get("courier_return_pagination_stop_reason")))
+    status_cols[6].metric("Courier HTTP", str(_safe_int(run_summary.get("courier_return_last_http_status") or pagination.get("courier_return_last_http_status"))))
+    status_cols[7].metric("Caps reached", _bool_text(caps_reached))
+    status_cols[8].metric("Join cap reached", _bool_text(joins.get("join_cap_reached")))
+    status_cols[9].metric("Join cache hits", str(_safe_int(join_cache.get("cache_hit_count"))))
+    status_cols[10].metric("Join required / completed", f"{_safe_int(joins.get('distinct_order_item_join_required'))} / {_safe_int(joins.get('distinct_order_item_join_completed'))}")
 
     if completeness_status != "COMPLETE_WITHIN_CAPS":
         st.warning(f"Monthly sync is partial: {completeness_status}.")
-    if _safe_text(run_summary.get("order_pagination_stop_reason")) == "NEXT_URL_MISSING":
+    if _safe_text(run_summary.get("order_pagination_stop_reason")) == "NEXT_URL_MISSING_WHILE_HAS_MORE" or _safe_text(pagination.get("order_pagination_stop_reason")) == "NEXT_URL_MISSING_WHILE_HAS_MORE":
         st.warning("Order pagination stopped because nextUrl was missing while hasMore was seen.")
-    if _safe_text(run_summary.get("customer_return_pagination_stop_reason")) == "NEXT_URL_MISSING":
+    if _safe_text(run_summary.get("customer_return_pagination_stop_reason")) == "NEXT_URL_MISSING_WHILE_HAS_MORE" or _safe_text(pagination.get("customer_return_pagination_stop_reason")) == "NEXT_URL_MISSING_WHILE_HAS_MORE":
         st.warning("Customer return pagination stopped because nextUrl was missing while hasMore was seen.")
-    if _safe_text(run_summary.get("courier_return_pagination_stop_reason")) == "NEXT_URL_MISSING":
+    if _safe_text(run_summary.get("courier_return_pagination_stop_reason")) == "NEXT_URL_MISSING_WHILE_HAS_MORE" or _safe_text(pagination.get("courier_return_pagination_stop_reason")) == "NEXT_URL_MISSING_WHILE_HAS_MORE":
         st.warning("Courier return pagination stopped because nextUrl was missing while hasMore was seen.")
     if _safe_bool(run_summary.get("return_cap_reached_any")):
         st.warning("Return page cap was reached for at least one return source.")
     if _safe_bool(joins.get("join_cap_reached")):
         st.warning("Join cap was reached before all distinct order_item_id values were resolved.")
+    if denominator_metrics.get("denominator_status_distribution"):
+        st.caption(f"Denominator status distribution: {json.dumps(denominator_metrics.get('denominator_status_distribution'), sort_keys=True)}")
     st.caption(
         f"Live join lookups attempted: {_safe_int(join_cache.get('live_join_lookups_attempted'))} | "
         f"Join cache hits: {_safe_int(join_cache.get('cache_hit_count'))} | "

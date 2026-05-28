@@ -348,20 +348,28 @@ def _write_join_cache_rows(rows: list[dict[str, Any]]) -> Path:
     return path
 
 
-def _pagination_stop_reason(diagnostics: dict[str, Any], warnings: list[str]) -> str:
+def _safe_error_message(value: Any) -> str:
+    text = _safe_text(value).strip()
+    if not text:
+        return ""
+    return " ".join(text.split())[:240]
+
+
+def _pagination_stop_reason(diagnostics: dict[str, Any], warnings: list[str] | None = None) -> str:
+    stopped_because = _safe_text(diagnostics.get("stopped_because")).strip().upper()
+    if stopped_because:
+        return stopped_because
     if _safe_bool(diagnostics.get("cap_reached")):
-        return "CAP_REACHED"
+        return "STOPPED_AT_PAGE_CAP"
     if _safe_bool(diagnostics.get("fetch_complete")):
-        return "COMPLETE"
+        return "COMPLETE_NO_MORE_PAGES"
     if _safe_bool(diagnostics.get("has_more_seen")) and not _safe_bool(diagnostics.get("next_url_seen")):
-        return "NEXT_URL_MISSING"
-    if any("unavailable for read-only monthly sync" in _safe_text(warning).lower() for warning in warnings):
-        return "UNAVAILABLE"
-    if _safe_bool(diagnostics.get("has_more_seen")) or _safe_bool(diagnostics.get("next_url_seen")):
-        return "UNRESOLVED_CONTINUATION"
+        return "NEXT_URL_MISSING_WHILE_HAS_MORE"
     if _safe_int(diagnostics.get("rows_fetched")) == 0:
-        return "NO_ROWS"
-    return "COMPLETE"
+        return "EMPTY_FIRST_PAGE"
+    if warnings and any("unavailable for read-only monthly sync" in _safe_text(warning).lower() for warning in warnings):
+        return "API_ERROR_AFTER_PARTIAL_FETCH"
+    return "UNKNOWN_STOP_REASON"
 
 
 def _safe_page_size(page_size: int, ceiling: int) -> int:
@@ -474,6 +482,7 @@ def _read_only_paginated_fetch(
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     diagnostics = {
+        "endpoint": path,
         "pages_requested": 0,
         "pages_fetched": 0,
         "rows_fetched": 0,
@@ -482,20 +491,26 @@ def _read_only_paginated_fetch(
         "cap_reached": False,
         "fetch_complete": False,
         "pagination_mode": "single_page",
+        "last_http_status": None,
+        "last_safe_error": "",
+        "stopped_because": "",
     }
     next_url: str | None = None
     next_token: str = ""
     request_json = dict(initial_json_body or {})
     request_params = dict(initial_params or {})
     source_label = path
-    unresolved_incomplete = False
+    stop_reason = ""
+    last_request_was_next_url = False
 
     for page_number in range(1, max(1, max_pages) + 1):
         diagnostics["pages_requested"] += 1
+        last_request_was_next_url = False
         if page_number == 1:
             result = client.request(method, path, params=request_params or None, json_body=request_json or None)
         else:
             if next_url:
+                last_request_was_next_url = True
                 result = client.get(_resolve_next_url(path, next_url))
             elif next_token:
                 if method.upper() == "POST":
@@ -505,18 +520,26 @@ def _read_only_paginated_fetch(
                     token_params.update({"pageToken": next_token, "nextPageToken": next_token, "paginationToken": next_token, "cursor": next_token})
                     result = client.request(method, path, params=token_params)
             else:
-                unresolved_incomplete = True
+                stop_reason = "UNKNOWN_STOP_REASON"
                 break
 
         payload = result.get("data")
+        diagnostics["last_http_status"] = result.get("http_status")
+        if result.get("status") != "READY":
+            diagnostics["last_safe_error"] = _safe_error_message(result.get("message"))
         if method.upper() == "POST":
             page_records = _flatten_order_item_records(payload)
         else:
             page_records = _flatten_return_records(payload)
 
         if result.get("status") != "READY" and not page_records:
+            if diagnostics["pages_fetched"] == 0 and not rows:
+                stop_reason = "EMPTY_FIRST_PAGE"
+            elif last_request_was_next_url:
+                stop_reason = "NEXT_URL_FAILED"
+            else:
+                stop_reason = "API_ERROR_AFTER_PARTIAL_FETCH"
             warnings.append(f"{source_label} was unavailable for read-only monthly sync.")
-            unresolved_incomplete = True
             break
 
         diagnostics["pages_fetched"] += 1
@@ -532,25 +555,37 @@ def _read_only_paginated_fetch(
 
         if pagination["has_more"] and not next_url and not next_token:
             warnings.append("hasMore true but nextUrl missing; fetch may be incomplete.")
-            unresolved_incomplete = True
+            stop_reason = "NEXT_URL_MISSING_WHILE_HAS_MORE"
             break
 
         if not next_url and not next_token:
+            if page_number == 1 and diagnostics["rows_fetched"] == 0:
+                stop_reason = "EMPTY_FIRST_PAGE"
+            else:
+                stop_reason = "COMPLETE_NO_MORE_PAGES" if not pagination["has_more"] else "UNKNOWN_STOP_REASON"
             break
 
         if page_number >= max(1, max_pages):
             diagnostics["cap_reached"] = True
-            unresolved_incomplete = True
+            stop_reason = "STOPPED_AT_PAGE_CAP"
             break
 
         if page_number == 1 and pagination["pagination_mode"] != "single_page":
             diagnostics["pagination_mode"] = pagination["pagination_mode"]
 
+    if not stop_reason:
+        if diagnostics["cap_reached"]:
+            stop_reason = "STOPPED_AT_PAGE_CAP"
+        elif diagnostics["fetch_complete"]:
+            stop_reason = "COMPLETE_NO_MORE_PAGES"
+        elif diagnostics["pages_fetched"] == 0:
+            stop_reason = "EMPTY_FIRST_PAGE"
+        else:
+            stop_reason = "UNKNOWN_STOP_REASON"
+    diagnostics["stopped_because"] = stop_reason
     if diagnostics["cap_reached"]:
         warnings.append(f"Maximum page cap of {max_pages} reached for {source_label}.")
-    diagnostics["fetch_complete"] = not diagnostics["cap_reached"] and not unresolved_incomplete and not (
-        diagnostics["has_more_seen"] and not diagnostics["next_url_seen"] and not next_token
-    )
+    diagnostics["fetch_complete"] = diagnostics["stopped_because"] == "COMPLETE_NO_MORE_PAGES"
     return rows, diagnostics, warnings
 
 
@@ -1016,36 +1051,73 @@ def _read_csv_frame(path: Path, columns: list[str]) -> pd.DataFrame:
 
 
 def _compute_completeness_status(pagination_diagnostics: dict[str, Any], join_diagnostics: dict[str, Any], warnings: list[str]) -> str:
-    return_cap_reached = any(_safe_bool(pagination_diagnostics.get(key)) for key in ("customer_return_cap_reached", "courier_return_cap_reached"))
-    if return_cap_reached:
-        return "PARTIAL_RETURN_CAP_REACHED"
+    order_stop = _safe_text(pagination_diagnostics.get("order_pagination_stop_reason")).strip().upper()
+    customer_stop = _safe_text(pagination_diagnostics.get("customer_return_pagination_stop_reason")).strip().upper()
+    courier_stop = _safe_text(pagination_diagnostics.get("courier_return_pagination_stop_reason")).strip().upper()
+    if not order_stop or not customer_stop or not courier_stop:
+        return "PARTIAL_UNKNOWN"
+
+    if order_stop == "COMPLETE_NO_MORE_PAGES" and customer_stop == "COMPLETE_NO_MORE_PAGES" and courier_stop == "COMPLETE_NO_MORE_PAGES":
+        if not _safe_bool(join_diagnostics.get("join_cap_reached")):
+            return "COMPLETE_WITHIN_CAPS"
+
     if _safe_bool(join_diagnostics.get("join_cap_reached")):
         return "PARTIAL_JOIN_CAP_REACHED"
+    if order_stop == "STOPPED_AT_PAGE_CAP":
+        return "PARTIAL_ORDER_CAP_REACHED"
+    if customer_stop == "STOPPED_AT_PAGE_CAP" or courier_stop == "STOPPED_AT_PAGE_CAP":
+        return "PARTIAL_RETURN_CAP_REACHED"
 
-    order_unclear = (
-        _safe_bool(pagination_diagnostics.get("order_has_more_seen"))
-        and not _safe_bool(pagination_diagnostics.get("order_fetch_complete"))
-        and not _safe_bool(pagination_diagnostics.get("order_cap_reached"))
-    )
-    if order_unclear:
+    unknown_error_reasons = {
+        "UNKNOWN_STOP_REASON",
+        "API_ERROR_AFTER_PARTIAL_FETCH",
+        "NEXT_URL_FAILED",
+        "NEXT_URL_MISSING_WHILE_HAS_MORE",
+        "EMPTY_FIRST_PAGE",
+    }
+    if order_stop in unknown_error_reasons:
         return "PARTIAL_ORDER_PAGINATION_UNCLEAR"
-
+    if customer_stop in unknown_error_reasons or courier_stop in unknown_error_reasons:
+        return "PARTIAL_RETURN_PAGINATION_UNCLEAR"
     if any("unresolved" in _safe_text(warning).lower() or "missing" in _safe_text(warning).lower() for warning in warnings):
-        if not (
-            _safe_bool(pagination_diagnostics.get("order_fetch_complete"))
-            and _safe_bool(pagination_diagnostics.get("customer_return_fetch_complete"))
-            and _safe_bool(pagination_diagnostics.get("courier_return_fetch_complete"))
-        ):
-            return "PARTIAL_UNKNOWN"
-
-    required_fetch_keys = ("order_fetch_complete", "customer_return_fetch_complete", "courier_return_fetch_complete")
-    if not all(_safe_bool(pagination_diagnostics.get(key)) for key in required_fetch_keys):
         return "PARTIAL_UNKNOWN"
-    return "COMPLETE_WITHIN_CAPS"
+    return "PARTIAL_UNKNOWN"
 
 
 def _return_cap_reached_any(pagination_diagnostics: dict[str, Any]) -> bool:
     return any(_safe_bool(pagination_diagnostics.get(key)) for key in ("customer_return_cap_reached", "courier_return_cap_reached"))
+
+
+def _source_pagination_diagnostics(source: str, diagnostics: dict[str, Any]) -> dict[str, Any]:
+    stopped_because = _safe_text(diagnostics.get("stopped_because")).strip().upper() or _pagination_stop_reason(diagnostics, [])
+    return {
+        f"{source}_endpoint": _safe_text(diagnostics.get("endpoint")),
+        f"{source}_pages_requested": _safe_int(diagnostics.get("pages_requested")),
+        f"{source}_pages_fetched": _safe_int(diagnostics.get("pages_fetched")),
+        f"{source}_rows_fetched": _safe_int(diagnostics.get("rows_fetched")),
+        f"{source}_has_more_seen": _safe_bool(diagnostics.get("has_more_seen")),
+        f"{source}_next_url_seen": _safe_bool(diagnostics.get("next_url_seen")),
+        f"{source}_last_http_status": diagnostics.get("last_http_status"),
+        f"{source}_last_safe_error": _safe_text(diagnostics.get("last_safe_error")),
+        f"{source}_stopped_because": stopped_because,
+        f"{source}_pagination_stop_reason": stopped_because,
+        f"{source}_cap_reached": _safe_bool(diagnostics.get("cap_reached")),
+        f"{source}_fetch_complete": _safe_bool(diagnostics.get("fetch_complete")),
+        f"{source}_pagination_mode": _safe_text(diagnostics.get("pagination_mode")) or "single_page",
+    }
+
+
+def _denominator_status_distribution(summary_rows: list[dict[str, Any]]) -> dict[str, int]:
+    distribution: Counter[str] = Counter()
+    for row in summary_rows:
+        status = _safe_text(row.get("denominator_status")).strip().upper() or "UNKNOWN"
+        distribution[status] += 1
+    return dict(sorted(distribution.items()))
+
+
+def _count_summary_rows_with_denominator_status(summary_rows: list[dict[str, Any]], status: str) -> int:
+    target_status = status.upper()
+    return sum(1 for row in summary_rows if _safe_text(row.get("denominator_status")).strip().upper() == target_status)
 
 
 def _summary_json_from_frame(
@@ -1069,9 +1141,22 @@ def _summary_json_from_frame(
     else:
         summary_rows = summary_frame.to_dict("records")
 
-    customer_rate_populated = sum(1 for row in summary_rows if _safe_float(row.get("customer_return_rate")) is not None)
-    courier_rate_populated = sum(1 for row in summary_rows if _safe_float(row.get("courier_return_rate")) is not None)
-    missing_denominator_rows = sum(1 for row in summary_rows if _safe_text(row.get("denominator_status")).upper() == "MISSING_DENOMINATOR")
+    customer_rate_populated = sum(
+        1
+        for row in summary_rows
+        if _safe_float(row.get("customer_return_rate")) is not None
+        and _safe_text(row.get("denominator_status")).strip().upper() != "MISSING_DENOMINATOR"
+    )
+    courier_rate_populated = sum(
+        1
+        for row in summary_rows
+        if _safe_float(row.get("courier_return_rate")) is not None
+        and _safe_text(row.get("denominator_status")).strip().upper() != "MISSING_DENOMINATOR"
+    )
+    ready_denominator_rows = _count_summary_rows_with_denominator_status(summary_rows, "READY")
+    partial_denominator_rows = _count_summary_rows_with_denominator_status(summary_rows, "PARTIAL_DENOMINATOR")
+    missing_denominator_rows = _count_summary_rows_with_denominator_status(summary_rows, "MISSING_DENOMINATOR")
+    denominator_status_distribution = _denominator_status_distribution(summary_rows)
     cogs_pending_count = sum(1 for row in summary_rows if _safe_text(row.get("cogs_status")).upper() == "COGS_PENDING")
     google_demand_pending_count = sum(1 for row in summary_rows if _safe_text(row.get("google_demand_status")).upper() == "GOOGLE_DEMAND_PENDING")
     pnl_unavailable_count = sum(1 for row in summary_rows if _safe_text(row.get("pnl_status")).upper() == "PNL_UNAVAILABLE_REPORTS_API_BLOCKED")
@@ -1087,7 +1172,11 @@ def _summary_json_from_frame(
         "summary_rows": len(summary_rows),
         "customer_return_rate_populated_count": customer_rate_populated,
         "courier_return_rate_populated_count": courier_rate_populated,
+        "ready_denominator_summary_rows": ready_denominator_rows,
+        "partial_denominator_summary_rows": partial_denominator_rows,
+        "missing_denominator_summary_rows": missing_denominator_rows,
         "missing_denominator_rows": missing_denominator_rows,
+        "denominator_status_distribution": denominator_status_distribution,
         "cogs_pending_count": cogs_pending_count,
         "google_demand_pending_count": google_demand_pending_count,
         "pnl_unavailable_count": pnl_unavailable_count,
@@ -1098,11 +1187,26 @@ def _summary_json_from_frame(
         "order_pagination_stop_reason": _safe_text(pagination_diagnostics.get("order_pagination_stop_reason")),
         "customer_return_pagination_stop_reason": _safe_text(pagination_diagnostics.get("customer_return_pagination_stop_reason")),
         "courier_return_pagination_stop_reason": _safe_text(pagination_diagnostics.get("courier_return_pagination_stop_reason")),
+        "order_last_http_status": pagination_diagnostics.get("order_last_http_status"),
+        "customer_return_last_http_status": pagination_diagnostics.get("customer_return_last_http_status"),
+        "courier_return_last_http_status": pagination_diagnostics.get("courier_return_last_http_status"),
+        "order_last_safe_error": _safe_text(pagination_diagnostics.get("order_last_safe_error")),
+        "customer_return_last_safe_error": _safe_text(pagination_diagnostics.get("customer_return_last_safe_error")),
+        "courier_return_last_safe_error": _safe_text(pagination_diagnostics.get("courier_return_last_safe_error")),
         "return_cap_reached_any": _return_cap_reached_any(pagination_diagnostics),
         "join_cap_reached": _safe_bool(join_diagnostics.get("join_cap_reached")),
         "distinct_order_item_join_required": _safe_int(join_diagnostics.get("distinct_order_item_join_required")),
         "distinct_order_item_join_completed": _safe_int(join_diagnostics.get("distinct_order_item_join_completed")),
         "completeness_status": completeness_status,
+        "denominator_metrics": {
+            "summary_rows": len(summary_rows),
+            "ready_denominator_summary_rows": ready_denominator_rows,
+            "partial_denominator_summary_rows": partial_denominator_rows,
+            "missing_denominator_summary_rows": missing_denominator_rows,
+            "customer_return_rate_populated_count": customer_rate_populated,
+            "courier_return_rate_populated_count": courier_rate_populated,
+            "denominator_status_distribution": denominator_status_distribution,
+        },
         "safety_caps": safety_caps,
         "calculated_at": utc_now(),
     }
@@ -1134,7 +1238,20 @@ def run_monthly_sync_pipeline(
             "summary_rows": 0,
             "customer_return_rate_populated_count": 0,
             "courier_return_rate_populated_count": 0,
+            "ready_denominator_summary_rows": 0,
+            "partial_denominator_summary_rows": 0,
+            "missing_denominator_summary_rows": 0,
             "missing_denominator_rows": 0,
+            "denominator_status_distribution": {},
+            "denominator_metrics": {
+                "summary_rows": 0,
+                "ready_denominator_summary_rows": 0,
+                "partial_denominator_summary_rows": 0,
+                "missing_denominator_summary_rows": 0,
+                "customer_return_rate_populated_count": 0,
+                "courier_return_rate_populated_count": 0,
+                "denominator_status_distribution": {},
+            },
             "warnings": [message],
             "message": message,
             "output_paths": {},
@@ -1144,6 +1261,12 @@ def run_monthly_sync_pipeline(
             "order_pagination_stop_reason": "",
             "customer_return_pagination_stop_reason": "",
             "courier_return_pagination_stop_reason": "",
+            "order_last_http_status": None,
+            "customer_return_last_http_status": None,
+            "courier_return_last_http_status": None,
+            "order_last_safe_error": "",
+            "customer_return_last_safe_error": "",
+            "courier_return_last_safe_error": "",
             "return_cap_reached_any": False,
             "distinct_order_item_join_required": 0,
             "distinct_order_item_join_completed": 0,
@@ -1212,39 +1335,14 @@ def run_monthly_sync_pipeline(
 
     customer_return_rows = int(returns_df["return_source"].fillna("").astype(str).eq("customer_return").sum()) if not returns_df.empty and "return_source" in returns_df.columns else 0
     courier_return_rows = int(returns_df["return_source"].fillna("").astype(str).eq("courier_return").sum()) if not returns_df.empty and "return_source" in returns_df.columns else 0
-    pagination_diagnostics = {
-        "order_pages_requested": order_diag.get("pages_requested", 0),
-        "order_pages_fetched": order_diag.get("pages_fetched", 0),
-        "order_rows_fetched": order_diag.get("rows_fetched", 0),
-        "order_has_more_seen": bool(order_diag.get("has_more_seen", False)),
-        "order_next_url_seen": bool(order_diag.get("next_url_seen", False)),
-        "order_cap_reached": bool(order_diag.get("cap_reached", False)),
-        "order_pagination_mode": order_diag.get("pagination_mode", "single_page"),
-        "order_fetch_complete": bool(order_diag.get("fetch_complete", False)),
-        "customer_return_pages_requested": customer_diag.get("pages_requested", 0),
-        "customer_return_pages_fetched": customer_diag.get("pages_fetched", 0),
-        "customer_return_rows_fetched": customer_diag.get("rows_fetched", 0),
-        "customer_return_has_more_seen": bool(customer_diag.get("has_more_seen", False)),
-        "customer_return_next_url_seen": bool(customer_diag.get("next_url_seen", False)),
-        "customer_return_cap_reached": bool(customer_diag.get("cap_reached", False)),
-        "customer_return_fetch_complete": bool(customer_diag.get("fetch_complete", False)),
-        "customer_return_pagination_mode": customer_diag.get("pagination_mode", "single_page"),
-        "courier_return_pages_requested": courier_diag.get("pages_requested", 0),
-        "courier_return_pages_fetched": courier_diag.get("pages_fetched", 0),
-        "courier_return_rows_fetched": courier_diag.get("rows_fetched", 0),
-        "courier_return_has_more_seen": bool(courier_diag.get("has_more_seen", False)),
-        "courier_return_next_url_seen": bool(courier_diag.get("next_url_seen", False)),
-        "courier_return_cap_reached": bool(courier_diag.get("cap_reached", False)),
-        "courier_return_fetch_complete": bool(courier_diag.get("fetch_complete", False)),
-        "courier_return_pagination_mode": courier_diag.get("pagination_mode", "single_page"),
-        "order_pagination_stop_reason": _pagination_stop_reason(order_diag, order_warnings),
-        "customer_return_pagination_stop_reason": _pagination_stop_reason(customer_diag, customer_warnings),
-        "courier_return_pagination_stop_reason": _pagination_stop_reason(courier_diag, courier_warnings),
-        "return_cap_reached_any": _return_cap_reached_any({
-            "customer_return_cap_reached": customer_diag.get("cap_reached", False),
-            "courier_return_cap_reached": courier_diag.get("cap_reached", False),
-        }),
-    }
+    pagination_diagnostics = {}
+    pagination_diagnostics.update(_source_pagination_diagnostics("order", order_diag))
+    pagination_diagnostics.update(_source_pagination_diagnostics("customer_return", customer_diag))
+    pagination_diagnostics.update(_source_pagination_diagnostics("courier_return", courier_diag))
+    pagination_diagnostics["return_cap_reached_any"] = _return_cap_reached_any({
+        "customer_return_cap_reached": customer_diag.get("cap_reached", False),
+        "courier_return_cap_reached": courier_diag.get("cap_reached", False),
+    })
     join_diagnostics = {
         "return_rows_needing_join": join_diagnostics.get("return_rows_needing_join", 0),
         "distinct_return_order_item_ids": join_diagnostics.get("distinct_return_order_item_ids", 0),
