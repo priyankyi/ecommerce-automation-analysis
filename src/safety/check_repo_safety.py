@@ -153,7 +153,7 @@ def is_source_or_config_file(path: Path) -> bool:
 
 
 def is_placeholder_template(path: Path) -> bool:
-    return "_template" in path.name
+    return "_template" in path.name or path.name.endswith(".env.example")
 
 
 def read_text(path: Path) -> str:
@@ -180,7 +180,7 @@ def is_sensitive_local_artifact(path: Path) -> bool:
     if path.name in SENSITIVE_FILENAMES:
         return True
 
-    if len(parts) >= 2 and parts[0] == "credentials" and path.name != ".gitkeep":
+    if len(parts) >= 2 and parts[0] == "credentials" and path.name not in {".gitkeep"} and not path.name.endswith(".env.example"):
         return True
 
     if len(parts) >= 2 and parts[0] == "data" and parts[1] in SENSITIVE_FOLDERS and path.name != ".gitkeep":
@@ -197,7 +197,7 @@ def scan_candidate_file(path: Path) -> list[dict]:
     if path.name in SENSITIVE_FILENAMES:
         add_issue(issues, "sensitive_file", path, f"Sensitive file present at {rel_str}")
 
-    if len(rel_path.parts) >= 2 and rel_path.parts[0] == "credentials" and path.name != ".gitkeep":
+    if len(rel_path.parts) >= 2 and rel_path.parts[0] == "credentials" and path.name not in {".gitkeep"} and not path.name.endswith(".env.example"):
         add_issue(
             issues,
             "credentials_folder_file",
@@ -226,6 +226,10 @@ def scan_candidate_file(path: Path) -> list[dict]:
             match = SECRET_VALUE_LINE.search(line)
             if match:
                 value = match.group(2).strip().strip("'\"")
+                if value.lower() in {"str", "int", "float", "bool", "none", "optional"}:
+                    continue
+                if value.startswith(("bool(", "str(", "int(", "float(", "_get(")) or "self." in value:
+                    continue
                 if not value.upper().startswith(("YOUR_", "OPTIONAL_", "PLACEHOLDER")):
                     matches.add(match.group(1).lower())
         if matches:

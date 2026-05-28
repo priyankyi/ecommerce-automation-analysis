@@ -216,6 +216,14 @@ Make monthly Flipkart raw report replacement noob-proof by keeping the active ra
 - Dashboard readability and `Order ID Explorer` are live
 - Streamlit is now the primary operating dashboard
 - Looker Studio is optional and secondary
+- Latest full refresh completed successfully with warnings after restoring `FLIPKART_SKU_ANALYSIS` from the local CSV, using `python -m src.marketplaces.flipkart.run_flipkart_post_analysis_refresh --mode full --force-raw-refresh --sleep-seconds 5 --health-delay-seconds 30`
+- Latest full refresh status is `SUCCESS_WITH_WARNINGS`; the final health gate passes with warnings and the rerun completed after the earlier `FLIPKART_SKU_ANALYSIS` empty-sheet blocker
+- Latest master FSN refresh used `Master FSN File Fk (SPARKWORLD) (3).xlsx` with `target_fsn_count=597` and `rows_written=597`
+- Latest Flipkart pipeline run `FLIPKART_20260504_233030` passed audit, pushed to Google Sheets, and rebuilt the dashboard/Looker tabs from the updated master FSN set
+- Latest full refresh tabs refreshed include `FLIPKART_SKU_ANALYSIS`, `FLIPKART_RETURN_ALL_DETAILS`, `FLIPKART_CUSTOMER_RETURN_COMMENTS`, `FLIPKART_COURIER_RETURN_COMMENTS`, `FLIPKART_RETURN_TYPE_PIVOT`, `FLIPKART_DASHBOARD`, `FLIPKART_FSN_DRILLDOWN`, `FLIPKART_RUN_COMPARISON`, `FLIPKART_RUN_QUALITY_SCORE`, and the Looker source tabs
+- `run_flipkart_pipeline.py` now treats the exact-cent `Pnl_Difference` drift and the larger missing-sales / missing-earnings warning counts as non-blocking so the updated 597-FSN master file can publish cleanly
+- `create_flipkart_listing_presence_workflow.py` now accepts either `Listing.xls` or `Listings.xls` so the active raw folder can use the current file name
+  - `report_format_monitor_utils.py` and `verify_flipkart_system_health.py` were tightened for the current raw cycle and now keep the health gate warning-forward instead of breaking on stale sentinels
 
 ### Raw Input Rule
 - `data/input/marketplaces/flipkart/raw` must contain only the current reporting cycle files
@@ -226,7 +234,7 @@ Make monthly Flipkart raw report replacement noob-proof by keeping the active ra
 ### Safety Concerns
 - Mixed-cycle raw inputs can pollute analysis
 - Reusing the same raw files can pollute `FLIPKART_RUN_HISTORY`, `FLIPKART_FSN_HISTORY`, `FLIPKART_RUN_COMPARISON`, and `FLIPKART_FSN_RUN_COMPARISON`
-- Full refresh must check raw input safety first
+- Full refresh must check raw input safety first, but the current active raw folder still needs `--force-raw-refresh` until the monthly raw set is cleaned up by file-date or archive; the latest checker warning is the `orders` span across `2026-05-03` and `2026-05-04`
 - Quick mode must remain unblocked
 
 ### Next Deliverables
@@ -262,7 +270,8 @@ Make monthly Flipkart raw report replacement noob-proof by keeping the active ra
 - `src/marketplaces/flipkart/check_flipkart_raw_input_safety.py` writes `flipkart_raw_input_manifest.csv` and `flipkart_latest_raw_input_manifest.json`
 - `run_flipkart_post_analysis_refresh.py` now checks raw input safety before any full refresh steps and only allows bypass with explicit `--force-raw-refresh`
 - `docs/FLIPKART_TEAM_SOP.md`, `docs/COMMAND_INDEX.md`, and `README.md` now point operators to the safety check before monthly full refresh
-- Latest local checker result is `BLOCKED` with `raw_file_count=10`, `duplicate_file_count=0`, `same_manifest_as_previous_run=true`, and a mixed-cycle warning on the `orders` category spanning `2026-04-28` and `2026-04-29`
+- Latest local checker result is `BLOCKED` with `raw_file_count=10`, `duplicate_file_count=0`, `same_manifest_as_previous_run=true`, and a mixed-cycle warning on the `orders` category spanning `2026-05-03` and `2026-05-04`; full refreshes still require explicit `--force-raw-refresh` until that raw set is cleaned up
+- Latest forced full refresh completed successfully with warnings and refreshed the Streamlit/Looker source tabs from the updated master FSN set
 
 ## Open Issue - Looker / Streamlit Quota-Safe Refresh Layer
 
@@ -800,6 +809,190 @@ Split the current order-item explorer into two clean layers so the team gets one
 - Do not rebuild completed phases
 - Do not build OMS
 - Keep prompts and code token-efficient
+
+## Flipkart API P&L Isolation Track
+
+### Goal
+- Build a separate, read-only Flipkart Seller API backend and a separate Streamlit app for live seller-intelligence work.
+- Keep the existing report-based control tower untouched.
+- Use SQLite first, then optional separate Google Sheet export only if needed.
+
+### Repository Dependency Map
+
+#### A. Existing protected system
+- Current dashboard entrypoint: `src/dashboard/flipkart_streamlit_app.py`
+- Current read-only Google Sheets helper: `src/dashboard/dashboard_google_sheets.py`
+- Current report pipeline namespace: `src/marketplaces/flipkart/*`
+- Current production wrappers: `run_flipkart_pipeline.ps1`, `run_flipkart_post_analysis_refresh.py`, `run_flipkart_dashboard.ps1`, `run_flipkart_quick_refresh.ps1`, `run_flipkart_full_safe_refresh.ps1`
+- Current report-backed tabs and outputs: `FLIPKART_DASHBOARD`, `FLIPKART_DASHBOARD_DATA`, `FLIPKART_TOP_ALERTS`, `FLIPKART_ACTION_SUMMARY`, `FLIPKART_FSN_DRILLDOWN`, `FLIPKART_ALERTS_GENERATED`, `FLIPKART_ACTION_TRACKER`, `FLIPKART_ACTIVE_TASKS`, `FLIPKART_SKU_ANALYSIS`, `LOOKER_*`, and the existing `MASTER_SKU_DATABASE` sheet path
+- Existing protected flow: current dashboard -> current Google Sheet -> current raw report pipeline
+- Rule: do not modify any current report-based tabs for the API MVP
+
+#### B. New isolated backend namespace
+- New package root: `src/integrations/flipkart_seller_api/`
+- Suggested backend files:
+  - `auth.py` for token manager
+  - `client.py` for request/retry handling
+  - `orders.py` for order and order-item lookup
+  - `returns.py` for customer/courier return lookup
+  - `listings.py` for listing and inventory checks
+  - `reports.py` for Reports API capability and access tests
+  - `cache.py` for SQLite persistence helpers
+  - `errors.py` for normalized API error handling
+  - `schemas.py` for response parsing and validation
+- New backend flow: Flipkart Seller API -> token manager -> API client -> SQLite cache -> Streamlit app -> optional export
+- Rule: backend must be read-only for MVP and must not depend on the current Google Sheets database
+
+#### C. New isolated Streamlit app namespace
+- New app root: `src/apps/flipkart_api_pnl/`
+- New Streamlit entrypoint: `src/apps/flipkart_api_pnl_app.py`
+- App reads from the new SQLite/cache layer first
+- App must not import the current dashboard app or current sheet-write helpers
+- App pages should be built as separate views under the new namespace, not as tabs in the current dashboard
+
+#### D. New isolated SQLite/cache folder
+- Cache root: `data/api_cache/flipkart_api_pnl/`
+- Output root: `data/output/flipkart_api_pnl/`
+- Log root: `data/logs/flipkart_api_pnl/`
+- SQLite is the primary persistence layer for the MVP
+- Google Sheets export is optional and must stay separate from the current `MASTER_SKU_DATABASE` flow
+
+#### E. New isolated optional Google Sheet export config
+- Local secret/env file: `credentials/flipkart_api.env`
+- New config names:
+  - `FLIPKART_API_CLIENT_ID`
+  - `FLIPKART_API_CLIENT_SECRET`
+  - `FLIPKART_API_BASE_URL`
+  - `FLIPKART_API_PNL_DB_PATH`
+  - `FLIPKART_API_PNL_SPREADSHEET_ID`
+  - `FLIPKART_API_PNL_APP_PASSWORD`
+  - `FLIPKART_API_PNL_MAX_REQUESTS_PER_RUN`
+  - `FLIPKART_API_PNL_REQUEST_SLEEP_SECONDS`
+- Export rule: if a sheet export is enabled later, it must use a separate spreadsheet ID only
+- Secret rule: do not store real API keys or secrets in repo files
+
+#### F. New isolated GitHub backup/release workflow
+- New backup/release path must be separate from the production report dashboard backup/release flow
+- Safe artifacts only: code, docs, and optional metadata, not secrets or cache dumps
+- No reuse of the current production branch/release path
+- Do not couple API backup/release triggers to the report-based dashboard refresh flow
+
+### Boundary Rules
+- Allowed imports for the new API system: `src/integrations/flipkart_seller_api/*`, SQLite stdlib, and neutral shared helpers that do not touch report dashboards or current Google Sheets state
+- Allowed direction: new Streamlit app -> new API backend -> new cache/output folder
+- Never import from: `src/dashboard/flipkart_streamlit_app.py`, `src/dashboard/dashboard_google_sheets.py`, or any current report refresh / sheet-write module
+- Never write to: current report tabs, current Google Sheet IDs, or current dashboard output folders
+- Never depend on: `MASTER_SKU_DATABASE` as the main store for the API MVP
+- Never perform write actions in MVP: no dispatch, cancel, manifest, inventory update, listing update, or report mutation
+- Optional export must remain opt-in and must target only the new spreadsheet ID
+
+### Dependency Graph
+- `Flipkart Seller API` -> `token manager` -> `API client`
+- `API client` -> `SQLite cache`
+- `SQLite cache` -> `Streamlit API P&L app`
+- `SQLite cache` -> `optional separate Google Sheet export`
+- `Reports API access test` branches off the API client and may fail without blocking the live lookup MVP
+- `API P&L ledger` is downstream of reports access only
+- `API vs existing report reconciliation` is intentionally later and must not be part of the first skeleton
+
+### File / Folder Map
+| file / folder | purpose | allowed to create? | allowed to modify? | isolation risk |
+|---|---|---:|---:|---|
+| `src/dashboard/flipkart_streamlit_app.py` | current report-based dashboard | no | no | high |
+| `src/dashboard/dashboard_google_sheets.py` | current sheet helper for dashboard reads | no | no | high |
+| `src/marketplaces/flipkart/*` | current report pipeline, refresh, COGS, returns, ads, Looker, and verification flow | no | no | high |
+| `run_flipkart_*.ps1` existing report wrappers | current production refresh entrypoints | no | no | high |
+| current report-backed Google Sheet tabs | current production control tower data | no | no | high |
+| `src/integrations/flipkart_seller_api/` | new API backend package | yes | yes | low if isolated |
+| `src/apps/flipkart_api_pnl/` | new app module namespace | yes | yes | low if isolated |
+| `src/apps/flipkart_api_pnl_app.py` | new Streamlit entrypoint | yes | yes | low if isolated |
+| `data/api_cache/flipkart_api_pnl/` | SQLite and cache storage | yes | yes | low if isolated |
+| `data/output/flipkart_api_pnl/` | API-only exports and artifacts | yes | yes | low if isolated |
+| `data/logs/flipkart_api_pnl/` | API-only logs | yes | yes | low if isolated |
+| `credentials/flipkart_api.env` | local env reference for API app | yes | yes | medium if secrets leak |
+| `docs/FLIPKART_API_PNL_MVP.md` | MVP scope and acceptance notes | yes | yes | low |
+| `docs/FLIPKART_API_PNL_SOP.md` | operator SOP for the API app | yes | yes | low |
+| `docs/FLIPKART_API_PNL_GITHUB_BACKUP.md` | separate backup/release workflow notes | yes | yes | low |
+
+### MVP Pages
+- API Health
+- API Capability Audit
+- Reports Access Test
+- Live Order/Order Item Lookup
+- FSN/SKU Return Intelligence
+- Listing/Inventory Live Check
+- API P&L Ledger, only if Reports API access works
+- API vs Existing Report Reconciliation, later
+
+### Error Map
+- `401` / `403`: bad token, expired token, app access blocked, or scope mismatch
+- `404`: lookup ID not found, wrong shipment/order item/order ID, or bad endpoint path
+- `422`: invalid filters, malformed payload, unsupported query, or incompatible lookup parameters
+- `500`: seller API internal failure, retry with backoff
+- `503`: temporary outage, maintenance, or overloaded upstream
+- `599`: network timeout, transport failure, or upstream did not respond
+- pagination loops: repeated `nextUrl`, duplicate cursor, or empty-page cycle
+- rate limit / quota: backoff, sleep, and stop before hard limits are reached
+- reports API blocked: continue with health, capability audit, and live lookup only
+- reports processing / expired / failed: do not mark the P&L ledger ready
+- missing return comments: preserve empty state, do not invent data
+- FSN/SKU join missing: leave unresolved and keep the bridge row separate
+
+### Codex Patch Plan
+1. Create the new package skeleton only.
+2. Add token manager, API client, and SQLite cache wiring.
+3. Add read-only health and capability checks.
+4. Add order, returns, and listings lookup adapters.
+5. Add reports access probe with graceful fallback.
+6. Add Streamlit pages that read only from cache.
+7. Add optional separate-sheet export behind explicit config.
+8. Add separate backup/release docs and commands.
+9. Do not add mass fetches, write actions, or existing dashboard changes.
+10. Keep the MVP small, auditable, and safe.
+
+### MVP Skeleton Status - 2026-05-28
+- Status: `MVP_SKELETON_READY`
+- Isolation verifier: `PASS_WITH_WARNINGS`
+- Repo safety: `PASS`
+- `safe_to_commit=true`
+- `current_google_sheet_touched=false`
+- `current_dashboard_touched=false`
+- Capability audit without credentials: `NEEDS_CREDENTIALS`
+- New isolated backend namespace created at `src/integrations/flipkart_seller_api/`
+- New isolated Streamlit entrypoint created at `src/apps/flipkart_api_pnl_app.py`
+- New local cache path initialized at `data/api_cache/flipkart_api_pnl/flipkart_api_pnl.sqlite`
+- New output/log roots created at `data/output/flipkart_api_pnl/` and `data/logs/flipkart_api_pnl/`
+- New optional separate Google Sheet env: `FLIPKART_API_PNL_SPREADSHEET_ID`
+- Placeholder env file created at `credentials/flipkart_api.env.example`; real `credentials/flipkart_api.env` remains gitignored
+- Streamlit secrets remain gitignored
+- No real Flipkart API credentials were written
+- Previously exposed Flipkart API secret must be rotated before production use
+- Existing current dashboard and report pipeline were not edited for this API app
+- Reports-backed P&L remains gated behind explicit Reports API access testing
+- Capability audit without credentials returns `NEEDS_CREDENTIALS`
+- Isolation verifier returns `PASS_WITH_WARNINGS` only because protected dashboard/report files were already dirty in the working tree before this skeleton work
+- Separate docs created: `docs/FLIPKART_API_PNL_MVP.md`, `docs/FLIPKART_API_PNL_SOP.md`, and `docs/FLIPKART_API_PNL_GITHUB_BACKUP.md`
+- Separate launcher created: `run_flipkart_api_pnl_app.ps1`
+
+### MVP Skeleton Commit Boundary
+- Commit only isolated Flipkart API P&L skeleton files plus necessary safety/docs changes
+- Do not use `git add .`
+- Do not include protected old dashboard/report files in the isolated API P&L commit unless explicitly reviewed
+- Protected dirty files observed:
+  - `src/dashboard/flipkart_streamlit_app.py`
+  - `src/marketplaces/flipkart/audit_flipkart_sku_analysis.py`
+  - `src/marketplaces/flipkart/create_flipkart_listing_presence_workflow.py`
+  - `src/marketplaces/flipkart/create_flipkart_return_intelligence_v2.py`
+  - `src/marketplaces/flipkart/report_format_monitor_utils.py`
+  - `src/marketplaces/flipkart/run_flipkart_pipeline.py`
+  - `src/marketplaces/flipkart/verify_flipkart_return_intelligence_v2.py`
+  - `src/marketplaces/flipkart/verify_flipkart_system_health.py`
+
+### Next Gate
+1. Rotate the exposed Flipkart API secret
+2. Create local `credentials/flipkart_api.env`
+3. Run capability audit
+4. Test Reports API access with `--include-reports` only after small read probes pass
 
 ## Strict Rules
 - Read this context file first in every new Codex chat

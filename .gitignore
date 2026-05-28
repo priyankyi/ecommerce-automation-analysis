@@ -21,7 +21,9 @@ data/*
 !data/logs/.gitkeep
 credentials/*
 !credentials/.gitkeep
+!credentials/*.env.example
 credentials/visual_search.env
+credentials/flipkart_api.env
 
 # Local data folders
 data/input/*
@@ -48,3 +50,5 @@ Thumbs.db
 
 # Existing local caches
 .pytest_cache/
+graphify-out/cache/
+graphify-out/converted/
