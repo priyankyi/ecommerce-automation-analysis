@@ -56,6 +56,22 @@ def _extract_items(payload: Any) -> tuple[list[dict[str, Any]], str]:
     return [payload], "root"
 
 
+def _probe_status(http_status: int | None, rows_seen: int) -> str:
+    if http_status == 200:
+        return "SUCCESS_NO_ROWS" if rows_seen == 0 else "READY"
+    if http_status == 401:
+        return "AUTH_FAILED"
+    if http_status == 403:
+        return "ENDPOINT_PERMISSION_DENIED"
+    if http_status == 404:
+        return "NOT_FOUND"
+    if http_status == 422:
+        return "INVALID_PARAMETERS"
+    if http_status is None:
+        return "ERROR"
+    return "ERROR"
+
+
 def _first_item(payload: Any) -> dict[str, Any]:
     items, _ = _extract_items(payload)
     return items[0] if items else {}
@@ -89,8 +105,8 @@ def _detect_comment_fields(sample: dict[str, Any]) -> dict[str, Any]:
         ]
         if field in sample and sample.get(field) not in (None, "")
     ]
-    return_reason_field_found = "returnReason" in sample or "return_reason" in sample
-    return_sub_reason_field_found = "returnSubReason" in sample or "return_sub_reason" in sample
+    return_reason_field_found = any(field in sample for field in ("returnReason", "return_reason", "reason"))
+    return_sub_reason_field_found = any(field in sample for field in ("returnSubReason", "return_sub_reason", "subReason"))
     order_item_id_field_found = "orderItemId" in sample or "order_item_id" in sample
     sku_field_found = "sku" in sample
     fsn_field_found = "fsn" in sample
@@ -110,8 +126,9 @@ def _probe_summary(result: dict[str, Any], payload: Any, *, max_results: int) ->
     return_items, _ = _extract_items(payload)
     next_url_present = _detect_bool(payload, ("nextUrl", "next_url", "nextLink", "next_page_url", "downloadUrl"))
     has_more = _detect_bool(payload, ("hasMore", "has_more", "moreAvailable", "more_available")) or next_url_present
+    status = _probe_status(result.get("http_status"), len(return_items))
     return {
-        "status": result.get("status", "ERROR"),
+        "status": status,
         "http_status": result.get("http_status"),
         "rows_seen": len(return_items),
         "has_more": bool(has_more),
@@ -186,7 +203,7 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     shipment_safe = _safe_result(shipment_lookup)
     reports_safe = _safe_result(reports)
 
-    safe_live_ops = returns_customer_summary["status"] == "READY" and returns_courier_summary["status"] == "READY"
+    safe_live_ops = returns_customer_summary["status"] in {"READY", "SUCCESS_NO_ROWS"} and returns_courier_summary["status"] in {"READY", "SUCCESS_NO_ROWS"}
     safe_return_intelligence = safe_live_ops and comment_detection["customer_comment_available"] and comment_detection["return_reason_field_found"]
     safe_pnl = bool(args.include_reports) and _reports_ready(reports)
 
@@ -230,10 +247,11 @@ def _overall_status(
 ) -> str:
     if token.get("status") == "READY":
         probe_statuses = [returns_customer, returns_courier, listing_lookup, shipment_lookup, reports]
-        if any(item.get("status") in {"ERROR", "AUTH_FAILED"} and item.get("http_status") in {401, 403} for item in probe_statuses if isinstance(item, dict)):
+        if any(item.get("status") == "AUTH_FAILED" or item.get("http_status") == 401 for item in probe_statuses if isinstance(item, dict)):
             return "AUTH_FAILED"
-        required_ready = all(item.get("status") == "READY" for item in [returns_customer, returns_courier])
-        if required_ready and all(item.get("status") in {"READY", "SKIPPED"} for item in [listing_lookup, shipment_lookup, reports]):
+        endpoint_blocked = any(item.get("status") in {"ENDPOINT_PERMISSION_DENIED", "NOT_FOUND", "INVALID_PARAMETERS"} for item in probe_statuses if isinstance(item, dict))
+        required_ready = all(item.get("status") in {"READY", "SUCCESS_NO_ROWS"} for item in [returns_customer, returns_courier])
+        if required_ready and all(item.get("status") in {"READY", "SUCCESS_NO_ROWS", "SKIPPED"} for item in [listing_lookup, shipment_lookup, reports]) and not endpoint_blocked:
             return "READY"
         return "PARTIAL_READY"
     return str(token.get("status") or "ERROR")

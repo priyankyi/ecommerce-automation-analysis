@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
+
+import requests
+from requests.auth import HTTPBasicAuth
 
 from .config import load_config, mask_value
 
@@ -20,9 +20,9 @@ def mask_secret(value: str | None) -> str:
     return mask_value(value)
 
 
-def _token_url() -> str:
+def build_token_url(scope: str = "Seller_Api") -> str:
     config = load_config()
-    query = urllib.parse.urlencode({"grant_type": "client_credentials"})
+    query = urllib.parse.urlencode({"grant_type": "client_credentials", "scope": scope})
     return f"{config.base_url}/oauth-service/oauth/token?{query}"
 
 
@@ -68,26 +68,31 @@ def get_access_token() -> dict[str, Any]:
     if cached_token:
         return _clean_result("READY", token_present=True, http_status=200, error_type=None, message="Token available from in-memory cache.", expires_at=str(cached_expires_at) if cached_expires_at else None)
 
-    credentials = f"{config.client_id}:{config.client_secret}".encode("utf-8")
-    headers = {
-        "Authorization": f"Basic {base64.b64encode(credentials).decode('ascii')}",
-        "Accept": "application/json",
-    }
-    request = urllib.request.Request(_token_url(), method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            body = response.read().decode("utf-8", errors="replace")
-            data = json.loads(body) if body else {}
-            token = data.get("access_token")
-            if not token:
-                return _clean_result("AUTH_FAILED", token_present=False, http_status=response.status, error_type="TOKEN_MISSING", message="Token response did not include an access token.")
-            _TOKEN_CACHE["access_token"] = token
-            _TOKEN_CACHE["expires_at"] = _expires_at_from_response(data)
-            return _clean_result("READY", token_present=True, http_status=response.status, error_type=None, message="Token generated.", expires_at=_TOKEN_CACHE.get("expires_at"))
-    except urllib.error.HTTPError as exc:
-        return _clean_result("AUTH_FAILED", token_present=False, http_status=exc.code, error_type="HTTP_ERROR", message=f"Token request failed with HTTP {exc.code}.")
-    except urllib.error.URLError as exc:
-        return _clean_result("ERROR", token_present=False, http_status=None, error_type=exc.__class__.__name__, message=str(exc.reason or exc))
+        response = requests.get(
+            build_token_url("Seller_Api"),
+            auth=HTTPBasicAuth(config.client_id or "", config.client_secret or ""),
+            timeout=30,
+            headers={"Accept": "application/json"},
+        )
+        try:
+            data = response.json() if response.text else {}
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        token = data.get("access_token")
+        if response.status_code >= 400:
+            safe_message = str(data.get("error_description") or data.get("error") or response.reason or f"HTTP {response.status_code}")[:160]
+            error_type = "HTTP_ERROR" if response.status_code not in {401, 403} else "AUTH_FAILED"
+            return _clean_result("AUTH_FAILED" if response.status_code in {401, 403} else "ERROR", token_present=False, http_status=response.status_code, error_type=error_type, message=safe_message)
+        if not token:
+            return _clean_result("AUTH_FAILED", token_present=False, http_status=response.status_code, error_type="TOKEN_MISSING", message="Token response did not include an access token.")
+        _TOKEN_CACHE["access_token"] = token
+        _TOKEN_CACHE["expires_at"] = _expires_at_from_response(data)
+        return _clean_result("READY", token_present=True, http_status=response.status_code, error_type=None, message="Token generated.", expires_at=_TOKEN_CACHE.get("expires_at"))
+    except requests.RequestException as exc:
+        return _clean_result("ERROR", token_present=False, http_status=None, error_type=exc.__class__.__name__, message=str(exc)[:160])
     except Exception as exc:
         return _clean_result("ERROR", token_present=False, http_status=None, error_type=exc.__class__.__name__, message=str(exc))
 

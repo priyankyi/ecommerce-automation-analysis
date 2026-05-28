@@ -994,6 +994,142 @@ Split the current order-item explorer into two clean layers so the team gets one
 3. Run capability audit
 4. Test Reports API access with `--include-reports` only after small read probes pass
 
+### API Live Capability Audit Phase - 2026-05-28
+- Continuing the separate Flipkart API P&L / Live Ops app
+- Isolated API skeleton commit: `ff60f11 Add isolated Flipkart API PnL app skeleton`
+- New isolated app remains `src/apps/flipkart_api_pnl_app.py`
+- New isolated backend remains `src/integrations/flipkart_seller_api/`
+- New isolated DB remains `data/api_cache/flipkart_api_pnl/flipkart_api_pnl.sqlite`
+- New optional separate Google Sheet env remains `FLIPKART_API_PNL_SPREADSHEET_ID`
+- Current dashboard Google Sheet must not be used
+- Current report-based dashboard must remain separate
+- Existing Flipkart Control Tower COGS warnings are intentionally ignored for this API app phase because COGS has not been filled for all expanded SKUs
+- Continue API app build without touching the current dashboard, report pipeline, Looker tabs, COGS/returns/ads/order-item logic, raw-report logic, Google Ads, SerpApi, or visual search
+
+### Live Capability Audit Goal
+- Make API capability testing practical and safe with fresh rotated credentials loaded only from local `credentials/flipkart_api.env`
+- Run token generation without printing token, client secret, or full raw customer data
+- Run tiny read-only returns probes for `customer_return` and `courier_return`
+- Detect whether returns payload contains `orderItemId`, `orderId`, `FSN`, `SKU`, return reason, return sub-reason, and comment-like fields
+- Run listing probe only if `--test-sku` is supplied
+- Run order/shipment probe only if `--test-order-item-id` is supplied
+- Run Reports API access test only if `--include-reports` is explicitly passed
+- Store only safe schemas and summaries under `data/output/flipkart_api_pnl/`
+- Do not mass fetch
+- Do not use write/action endpoints
+- Do not enable Google Sheets export unless a separate `FLIPKART_API_PNL_SPREADSHEET_ID` is configured and it is not the current dashboard sheet
+
+### Basic API Capability Audit Complete - 2026-05-28
+- Latest verified result: `status=BASIC_API_AUDIT_COMPLETE`
+- Token diagnostic passed with `Seller_Api` scope only
+- `token_present=true`
+- Capability audit status: `READY`
+- `returns_customer=READY`
+- `returns_courier=READY`
+- `safe_to_build_live_ops=true`
+- `safe_to_build_return_intelligence=true`
+- `safe_to_build_pnl=false` until Reports API is tested separately
+- Return payload discovery confirmed `customer_comment_available=true`
+- Available comment fields detected: `comments`
+- `order_item_id_field_found=true`
+- `return_reason_field_found=true`
+- `sku_field_found=false`
+- `fsn_field_found=false`
+- Returns API can provide customer/courier returns, `orderItemId`, return reason, and comments
+- Returns API does not directly expose SKU or FSN in the detected payload
+- FSN/SKU return intelligence must use join logic: `returns.orderItemId -> order/shipment API -> SKU/FSN/listing data`
+- Business rule: customer returns are product/listing/QC risk
+- Business rule: courier returns are logistics/RTO/delivery risk
+- Business rule: total return is operational pressure only
+- Safe output files now include `data/output/flipkart_api_pnl/flipkart_api_capability_audit.json` and `data/output/flipkart_api_pnl/flipkart_return_payload_schema.json`
+- No API key, secret, token, or raw auth header was printed
+- `credentials/flipkart_api.env` remains local and ignored
+- Do not commit raw API payloads
+- Do not use write/action endpoints
+- Next technical gates: commit the basic API audit patch, test Reports API access separately, build API P&L ledger only if Reports API works, otherwise build Live Ops + Return Intelligence first, and implement FSN/SKU Return Intelligence using the orderItemId join path
+
+### Live Capability Audit Dependency Map
+- `credentials/flipkart_api.env` -> `src/integrations/flipkart_seller_api/config.py`
+- `config.py` -> `src/integrations/flipkart_seller_api/token_manager.py`
+- `token_manager.py` -> `src/integrations/flipkart_seller_api/client.py`
+- `client.py` -> `src/integrations/flipkart_seller_api/test_flipkart_api_capabilities.py`
+- `test_flipkart_api_capabilities.py` -> `src/integrations/flipkart_seller_api/db.py`
+- `db.py` -> safe output JSON/schema under `data/output/flipkart_api_pnl/`
+- safe output JSON/schema -> Streamlit `API Health` and `Capability Audit` pages
+
+### Next App Pages Map
+- `API Health`: token/config/db status only; no secret/token display
+- `Capability Audit`: tiny returns probes, optional SKU/order-item probes, safe schema output
+- `Reports Access Test`: explicit-only Reports API probe; P&L remains disabled until this passes
+- `Live Order / Order Item Lookup`: read-only lookup only when an ID is supplied
+- `FSN/SKU Return Intelligence`: use cached returns/order/listing rows to calculate customer/courier return rates
+- `Listing / Inventory Live Check`: read-only listing lookup only when SKU is supplied
+- `API P&L Ledger`: disabled until Reports API access passes
+
+### Next Patch Plan
+1. Add local `.env` loader support for `credentials/flipkart_api.env` without committing the real file
+2. Harden token and client results so token/client secret never appear in console, Streamlit, logs, or SQLite
+3. Make returns probes tiny by default and write only safe schema/summary JSON
+4. Add explicit payload-field detection for order item ID, order ID, FSN, SKU, reason, sub-reason, and comment-like fields
+5. Keep listing and order/shipment probes opt-in through supplied SKU/order item ID
+6. Keep Reports API checks behind `--include-reports`
+7. Add or update Streamlit API Health and Capability Audit panels to read safe summaries from SQLite/output
+8. Run compile, no-credential audit, tiny credential audit if local env is present, isolation verifier, and repo safety
+
+### Exact Files To Modify Next
+- `src/integrations/flipkart_seller_api/config.py`
+- `src/integrations/flipkart_seller_api/token_manager.py`
+- `src/integrations/flipkart_seller_api/client.py`
+- `src/integrations/flipkart_seller_api/test_flipkart_api_capabilities.py`
+- `src/integrations/flipkart_seller_api/return_intelligence.py`
+- `src/integrations/flipkart_seller_api/db.py`
+- `src/apps/flipkart_api_pnl_app.py`
+- `docs/FLIPKART_API_PNL_SOP.md`
+- `notes/PROJECT_CONTEXT_GRAPH.md`
+
+### Exact Safe Validation Commands
+```powershell
+python -m py_compile src/integrations/flipkart_seller_api/config.py src/integrations/flipkart_seller_api/token_manager.py src/integrations/flipkart_seller_api/client.py src/integrations/flipkart_seller_api/db.py src/integrations/flipkart_seller_api/test_flipkart_api_capabilities.py src/integrations/flipkart_seller_api/return_intelligence.py src/integrations/flipkart_seller_api/listings.py src/integrations/flipkart_seller_api/orders.py src/integrations/flipkart_seller_api/reports.py src/integrations/flipkart_seller_api/export_to_google_sheets.py src/integrations/flipkart_seller_api/verify_flipkart_api_pnl_isolation.py src/apps/flipkart_api_pnl_app.py
+python -m src.integrations.flipkart_seller_api.verify_flipkart_api_pnl_isolation
+python -m src.integrations.flipkart_seller_api.test_flipkart_api_capabilities
+python -m src.integrations.flipkart_seller_api.test_flipkart_api_capabilities --date-from 2026-05-01 --date-to 2026-05-02 --max-results 5
+python -m src.integrations.flipkart_seller_api.test_flipkart_api_capabilities --include-reports --date-from 2026-05-01 --date-to 2026-05-02 --max-results 5
+python -m src.safety.check_repo_safety
+```
+- Run the credential-backed tiny audit only after a rotated secret is present in local `credentials/flipkart_api.env`
+- Run the `--include-reports` command only after token and tiny read probes pass
+
+### Live Capability Error Handling Map
+- Missing credentials: return `NEEDS_CREDENTIALS`, skip API calls, show setup message, do not crash
+- Invalid credentials: return `AUTH_FAILED`, show masked client ID only, do not print secret/token
+- Token failure: return structured token error with HTTP status and safe message, do not proceed to probes
+- `403` Reports API blocked: mark `reports_access_ok=false`, keep Live Ops usable, keep API P&L Ledger disabled
+- Returns pagination: enforce tiny page limits, detect repeated `nextUrl`, stop on loop risk, log safe pagination summary only
+- Comment fields missing: set `customer_comment_available=false`, use reason/sub-reason only, do not claim comments exist
+- `orderItemId` missing: store schema warning, skip order-item joins, require order/shipment/listing fallback
+- SKU/FSN join missing: keep rows unresolved, record missing join warning, do not force low-confidence joins into return-rate summaries
+
+### OAuth Token Diagnostic Phase - 2026-05-28
+- Latest isolated API result reached `AUTH_FAILED` during token generation, before any seller API reads were reached
+- Latest audit output: `status=AUTH_FAILED`, `token.http_status=403`, `token_present=false`
+- Latest audit output: `returns_customer=SKIPPED`, `returns_courier=SKIPPED`, `listing_lookup=SKIPPED`, `shipment_lookup=SKIPPED`, `reports=SKIPPED`
+- Local `credentials/flipkart_api.env` exists, but the token request is still rejected by the OAuth endpoint
+- Official token flow to verify: `GET https://api.flipkart.net/oauth-service/oauth/token?grant_type=client_credentials&scope=Seller_Api` with Basic Auth
+- Likely causes to isolate next: swapped API key/secret, extra whitespace or quotes in `credentials/flipkart_api.env`, wrong scope, wrong token URL, Basic Auth encoding bug, or a disabled self-access app
+- Next patch goal: add a safe token diagnostic helper that tests `Seller_Api` and `Seller_Api,Default` with both `requests.HTTPBasicAuth` and a manual Basic header without printing credentials or tokens
+- New helper files to add: `src/integrations/flipkart_seller_api/token_diagnostics.py`, `run_flipkart_api_token_diagnostic.ps1`
+- Isolation verifier must also check the diagnostic helper exists and that diagnostic output stays redacted
+
+### API Basic Audit Implementation Notes - 2026-05-28
+- The isolated API patch now uses safe read-only probes only
+- `test_flipkart_api_capabilities.py` classifies 200 responses with zero rows as `SUCCESS_NO_ROWS`
+- `403` is treated as endpoint permission failure when it occurs on a specific API probe
+- `404` and `422` are surfaced as clean endpoint/parameter issues instead of auth failures
+- The Streamlit `API Health` page now shows the latest capability audit JSON and surfaces endpoint-level warnings
+- The Streamlit `API Health` page also shows `Customer comments not confirmed from API payload.` when comments are not detected
+- The audit output remains redacted and does not include token, secret, or raw auth header values
+- The API app stays isolated from the current dashboard and the current marketplace report pipeline
+
 ## Strict Rules
 - Read this context file first in every new Codex chat
 - Do not delete existing files

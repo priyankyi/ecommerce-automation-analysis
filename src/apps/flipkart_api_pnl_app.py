@@ -51,6 +51,32 @@ def _load_audit() -> dict | None:
         return None
 
 
+def _returns_endpoint_warning(audit: dict | None) -> str | None:
+    if not audit:
+        return None
+    token_status = audit.get("token", {}).get("status")
+    if token_status != "READY":
+        return None
+    for key in ("returns_customer", "returns_courier"):
+        probe = audit.get(key, {})
+        if probe.get("status") == "ENDPOINT_PERMISSION_DENIED" or probe.get("http_status") == 403:
+            return f"{key.replace('_', ' ').title()} endpoint is blocked with 403 permission denied."
+        if probe.get("status") == "NOT_FOUND" or probe.get("http_status") == 404:
+            return f"{key.replace('_', ' ').title()} endpoint returned 404 and needs endpoint or seller-scope verification."
+        if probe.get("status") == "INVALID_PARAMETERS" or probe.get("http_status") == 422:
+            return f"{key.replace('_', ' ').title()} endpoint rejected the probe parameters."
+    return None
+
+
+def _comment_field_notice(audit: dict | None) -> str | None:
+    if not audit:
+        return None
+    comment_fields = audit.get("comment_field_detection", {})
+    if not comment_fields.get("customer_comment_available"):
+        return "Customer comments not confirmed from API payload."
+    return None
+
+
 def main() -> None:
     st.set_page_config(page_title="Flipkart API P&L Console", layout="wide")
     st.title("Flipkart API P&L Console")
@@ -70,22 +96,15 @@ def main() -> None:
         if not audit:
             st.info("Run capability audit first.")
             return
-        st.json(
-            {
-                "status": audit.get("status"),
-                "token_status": audit.get("token", {}).get("status"),
-                "returns_customer_status": audit.get("returns_customer", {}).get("status"),
-                "returns_courier_status": audit.get("returns_courier", {}).get("status"),
-                "comment_fields": audit.get("comment_field_detection", {}),
-                "listing_probe_status": audit.get("listing_lookup", {}).get("status"),
-                "shipment_probe_status": audit.get("shipment_lookup", {}).get("status"),
-                "reports_status": audit.get("reports", {}).get("status"),
-                "safe_to_build_live_ops": audit.get("safe_to_build_live_ops"),
-                "safe_to_build_return_intelligence": audit.get("safe_to_build_return_intelligence"),
-                "safe_to_build_pnl": audit.get("safe_to_build_pnl"),
-                "warnings": audit.get("warnings", []),
-            }
-        )
+        st.json(audit)
+        endpoint_warning = _returns_endpoint_warning(audit)
+        if endpoint_warning:
+            st.warning(endpoint_warning)
+        comment_notice = _comment_field_notice(audit)
+        if comment_notice:
+            st.info(comment_notice)
+        elif audit.get("comment_field_detection", {}).get("customer_comment_available"):
+            st.success("Customer comments confirmed from API payload.")
         st.caption(f"Audit file: {AUDIT_FILENAME}")
         st.subheader("Recent health rows")
         st.dataframe(fetch_recent("api_health_check", 25), use_container_width=True)

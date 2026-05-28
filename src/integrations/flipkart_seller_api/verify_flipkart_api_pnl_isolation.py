@@ -49,6 +49,7 @@ def run_checks() -> dict[str, Any]:
     checks["credentials_env_not_tracked"] = _git_tracked("credentials/flipkart_api.env") is False
     checks["capability_audit_helper_exists"] = (REPO_ROOT / "run_flipkart_api_capability_audit.ps1").exists()
     checks["reports_helper_exists"] = (REPO_ROOT / "run_flipkart_api_reports_access_test.ps1").exists()
+    checks["token_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_token_diagnostic.ps1").exists()
     checks["streamlit_secrets_gitignored"] = is_gitignored(".streamlit/secrets.toml")
     checks["sqlite_schema_initializes"] = init_db().get("status") == "READY" and bool(list_tables())
     checks["no_write_action_functions_enabled"] = not _write_action_functions_found()
