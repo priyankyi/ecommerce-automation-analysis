@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import streamlit as st
 
@@ -13,7 +14,6 @@ from src.integrations.flipkart_seller_api.orders import lookup_order, lookup_ord
 from src.integrations.flipkart_seller_api.reports import run_reports_access_test
 from src.integrations.flipkart_seller_api.return_intelligence import calculate_return_rates_for_fsn_sku, fetch_returns_by_date_range
 from src.integrations.flipkart_seller_api.test_flipkart_api_capabilities import run_audit
-from src.integrations.flipkart_seller_api.token_manager import token_health_check
 
 
 PAGES = [
@@ -26,6 +26,7 @@ PAGES = [
     "API P&L Ledger",
     "API vs Existing Report Reconciliation",
 ]
+AUDIT_FILENAME = "flipkart_api_capability_audit.json"
 
 
 def password_gate() -> bool:
@@ -34,6 +35,20 @@ def password_gate() -> bool:
         return True
     entered = st.sidebar.text_input("App password", type="password")
     return entered == config.app_password
+
+
+def _audit_path() -> Path:
+    return load_config().output_dir / AUDIT_FILENAME
+
+
+def _load_audit() -> dict | None:
+    path = _audit_path()
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
 
 def main() -> None:
@@ -48,30 +63,54 @@ def main() -> None:
     page = st.sidebar.radio("Page", PAGES)
     config = load_config()
     st.sidebar.write(config.public_summary())
+    audit = _load_audit()
 
     if page == "API Health":
-        if st.button("Run token health check"):
-            st.json(token_health_check())
+        st.subheader("Latest capability audit")
+        if not audit:
+            st.info("Run capability audit first.")
+            return
+        st.json(
+            {
+                "status": audit.get("status"),
+                "token_status": audit.get("token", {}).get("status"),
+                "returns_customer_status": audit.get("returns_customer", {}).get("status"),
+                "returns_courier_status": audit.get("returns_courier", {}).get("status"),
+                "comment_fields": audit.get("comment_field_detection", {}),
+                "listing_probe_status": audit.get("listing_lookup", {}).get("status"),
+                "shipment_probe_status": audit.get("shipment_lookup", {}).get("status"),
+                "reports_status": audit.get("reports", {}).get("status"),
+                "safe_to_build_live_ops": audit.get("safe_to_build_live_ops"),
+                "safe_to_build_return_intelligence": audit.get("safe_to_build_return_intelligence"),
+                "safe_to_build_pnl": audit.get("safe_to_build_pnl"),
+                "warnings": audit.get("warnings", []),
+            }
+        )
+        st.caption(f"Audit file: {AUDIT_FILENAME}")
         st.subheader("Recent health rows")
         st.dataframe(fetch_recent("api_health_check", 25), use_container_width=True)
     elif page == "Capability Audit":
         st.info("This runs only small probes and does not call Reports API unless requested.")
-        date_from = st.date_input("Date from", value=None)
-        date_to = st.date_input("Date to", value=None)
+        date_from = st.text_input("Date from", "2026-05-01")
+        date_to = st.text_input("Date to", "2026-05-02")
         max_results = st.number_input("Max results", min_value=1, max_value=25, value=5)
+        include_reports = st.checkbox("Include reports probe", value=False)
+        test_sku = st.text_input("Test SKU (optional)")
+        test_order_item_id = st.text_input("Test Order Item ID (optional)")
         if st.button("Run capability audit"):
             args = type(
                 "Args",
                 (),
                 {
-                    "test_sku": None,
+                    "test_sku": test_sku or None,
                     "test_fsn": None,
-                    "test_order_item_id": None,
+                    "test_order_item_id": test_order_item_id or None,
                     "test_return_id": None,
-                    "date_from": str(date_from) if date_from else None,
-                    "date_to": str(date_to) if date_to else None,
-                    "include_reports": False,
+                    "date_from": date_from or None,
+                    "date_to": date_to or None,
+                    "include_reports": include_reports,
                     "max_results": int(max_results),
+                    "save_schema": "true",
                 },
             )()
             st.json(run_audit(args))
@@ -109,8 +148,11 @@ def main() -> None:
             st.json(_safe_display(get_listing_by_sku(sku)))
         st.dataframe(fetch_recent("api_listings", 50), use_container_width=True)
     elif page == "API P&L Ledger":
-        st.warning("Reports API not verified. P&L ledger is intentionally disabled.")
-        st.dataframe(fetch_recent("api_pnl_ledger", 50), use_container_width=True)
+        if audit and audit.get("safe_to_build_pnl"):
+            st.success("Reports access is safe enough for P&L builds.")
+            st.dataframe(fetch_recent("api_pnl_ledger", 50), use_container_width=True)
+        else:
+            st.warning("P&L ledger is disabled until the latest capability audit marks reports safe_to_build_pnl true.")
     else:
         st.info("Reconciliation is a later phase. It will compare API cache with the existing report dashboard without writing to the current dashboard sheet.")
         st.dataframe(fetch_recent("api_vs_excel_reconciliation", 50), use_container_width=True)
@@ -133,4 +175,3 @@ def _schema(value):
 
 if __name__ == "__main__":
     main()
-

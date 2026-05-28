@@ -11,7 +11,7 @@ from typing import Any
 
 from .config import load_config
 from .db import init_db, log_request, utc_now
-from .token_manager import get_access_token
+from .token_manager import get_access_token, get_cached_access_token
 
 
 RETRYABLE_STATUS = {500, 503, 599}
@@ -49,10 +49,14 @@ class FlipkartApiClient:
 
         token_result = get_access_token()
         if token_result.get("status") != "READY":
-            return {**{key: value for key, value in token_result.items() if key != "access_token"}, "data": None}
+            return {**token_result, "data": None}
+
+        access_token = get_cached_access_token()
+        if not access_token:
+            return {"status": "ERROR", "http_status": None, "error_type": "TOKEN_CACHE_MISSING", "message": "Access token cache is empty.", "data": None}
 
         body = None
-        headers = {"Authorization": f"Bearer {token_result['access_token']}", "Accept": "application/json"}
+        headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
         if json_body is not None:
             body = json.dumps(json_body).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -156,4 +160,3 @@ class FlipkartApiClient:
             503: "Flipkart API unavailable.",
             599: "Network timeout or upstream transport failure.",
         }.get(status, f"HTTP {status}.")
-

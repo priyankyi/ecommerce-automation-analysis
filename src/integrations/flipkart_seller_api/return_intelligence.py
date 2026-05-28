@@ -42,11 +42,11 @@ def detect_comment_fields(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fetch_returns_by_date_range(source: str, date_from: str | None, date_to: str | None, max_pages: int = 1) -> dict[str, Any]:
+def fetch_returns_by_date_range(source: str, date_from: str | None, date_to: str | None, max_results: int = 5) -> dict[str, Any]:
     client = FlipkartApiClient()
     result = client.get(
         "/sellers/v2/returns",
-        params={"source": source, "fromDate": date_from, "toDate": date_to, "pageSize": 25},
+        params={"source": source, "fromDate": date_from, "toDate": date_to, "pageSize": max(1, min(25, max_results))},
     )
     _cache_returns(source, result.get("data"))
     return result
@@ -188,4 +188,3 @@ def _write_summary_csv() -> Path:
             writer.writeheader()
             writer.writerows(rows)
     return path
-
