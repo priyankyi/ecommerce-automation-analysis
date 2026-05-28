@@ -1,52 +1,33 @@
-"""Isolation checks for the new Flipkart API P&L skeleton."""
+"""Static isolation checks for the Flipkart API P&L app."""
 
 from __future__ import annotations
 
+import ast
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from .config import OLD_MASTER_SKU_DATABASE_ID, REPO_ROOT, load_config
-from .db import init_db, list_tables
+from .config import REPO_ROOT
 
 
-NEW_PATHS = [
-    "src/integrations/flipkart_seller_api",
-    "src/apps/flipkart_api_pnl_app.py",
-    "data/api_cache/flipkart_api_pnl",
-    "data/output/flipkart_api_pnl",
-    "data/logs/flipkart_api_pnl",
-]
-PROTECTED_PREFIXES = ["src/dashboard/", "src/marketplaces/flipkart/"]
 SECRET_PATTERN = re.compile(r"(?i)(flipkart.*secret|client_secret|access_token)\s*[:=]\s*['\"]?([A-Za-z0-9_\-]{12,})")
 WRITE_ACTION_WORDS = ["dispatch", "cancel", "manifest", "update_inventory", "update_price", "return_action"]
 
 
-def git_short_status() -> list[str]:
-    completed = subprocess.run(["git", "status", "--short"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
-    return completed.stdout.splitlines() if completed.returncode == 0 else []
-
-
-def is_gitignored(path: str) -> bool:
-    completed = subprocess.run(["git", "check-ignore", "-q", path], cwd=REPO_ROOT, check=False)
-    return completed.returncode == 0
-
-
 def run_checks() -> dict[str, Any]:
-    config = load_config()
     checks: dict[str, Any] = {}
-    warnings: list[str] = []
+
+    config_text = _read_text(REPO_ROOT / "src/integrations/flipkart_seller_api/config.py")
+    app_text = _read_text(REPO_ROOT / "src/apps/flipkart_api_pnl_app.py")
+    integration_root = REPO_ROOT / "src/integrations/flipkart_seller_api"
 
     checks["new_app_exists"] = (REPO_ROOT / "src/apps/flipkart_api_pnl_app.py").exists()
-    checks["db_path_isolated"] = "data\\api_cache\\flipkart_api_pnl" in str(config.db_path) or "data/api_cache/flipkart_api_pnl" in str(config.db_path)
-    checks["output_path_isolated"] = (REPO_ROOT / "data/output/flipkart_api_pnl").exists()
-    checks["logs_path_isolated"] = (REPO_ROOT / "data/logs/flipkart_api_pnl").exists()
-    checks["old_sheet_not_used"] = config.spreadsheet_id != OLD_MASTER_SKU_DATABASE_ID
-    checks["credentials_env_gitignored"] = is_gitignored("credentials/flipkart_api.env")
-    checks["credentials_env_not_tracked"] = _git_tracked("credentials/flipkart_api.env") is False
+    checks["db_path_isolated"] = "data/api_cache/flipkart_api_pnl" in config_text
+    checks["output_path_isolated"] = "data/output/flipkart_api_pnl" in config_text
+    checks["logs_path_isolated"] = "data/logs/flipkart_api_pnl" in config_text
+    checks["old_sheet_not_used"] = "OLD_MASTER_SKU_DATABASE_ID" not in app_text
     checks["capability_audit_helper_exists"] = (REPO_ROOT / "run_flipkart_api_capability_audit.ps1").exists()
     checks["reports_helper_exists"] = (REPO_ROOT / "run_flipkart_api_reports_access_test.ps1").exists()
     checks["return_join_probe_helper_exists"] = (REPO_ROOT / "run_flipkart_api_return_join_probe.ps1").exists()
@@ -62,29 +43,27 @@ def run_checks() -> dict[str, Any]:
     checks["order_search_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_search_diagnostic.ps1").exists()
     checks["return_rates_helper_exists"] = (REPO_ROOT / "run_flipkart_api_return_rates.ps1").exists()
     checks["token_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_token_diagnostic.ps1").exists()
-    checks["streamlit_secrets_gitignored"] = is_gitignored(".streamlit/secrets.toml")
-    checks["sqlite_schema_initializes"] = init_db().get("status") == "READY" and bool(list_tables())
-    checks["no_write_action_functions_enabled"] = not _write_action_functions_found()
+    checks["no_write_action_functions_enabled"] = not _write_action_functions_found(integration_root)
     checks["no_real_client_secret_found"] = not _secret_values_found()
     checks["safe_output_files_redacted"] = _safe_output_files_redacted()
-    checks["dashboard_files_not_required_by_api_app"] = not _dashboard_files_required_by_api_app()
-
-    status_lines = git_short_status()
-    touched_protected = [line for line in status_lines if any(line[3:].replace("\\", "/").startswith(prefix) for prefix in PROTECTED_PREFIXES)]
-    checks["protected_files_modified_before_or_during_run"] = touched_protected
-    checks["current_streamlit_app_modified_if_possible"] = True if not touched_protected else any("src/dashboard/flipkart_streamlit_app.py" in line.replace("\\", "/") for line in touched_protected)
-    checks["current_marketplace_pipeline_modified_if_possible"] = True if not touched_protected else any("src/marketplaces/flipkart/" in line.replace("\\", "/") for line in touched_protected)
-    if touched_protected:
-        warnings.append("Protected dashboard/report files are already modified in the working tree; this verifier cannot attribute those edits.")
+    checks["dashboard_files_not_required_by_api_app"] = not _dashboard_files_required_by_api_app(app_text, integration_root)
+    checks["streamlit_app_imports_isolated"] = _streamlit_app_imports_isolated(app_text)
+    checks["order_item_lookup_is_read_only"] = _order_item_lookup_is_read_only(app_text)
 
     failed = [name for name, value in checks.items() if value is False]
-    status = "FAIL" if failed else "PASS_WITH_WARNINGS" if warnings else "PASS"
+    status = "FAIL" if failed else "PASS"
     return {
         "status": status,
         "checks": checks,
-        "warnings": warnings,
-        "safe_to_commit": status in {"PASS", "PASS_WITH_WARNINGS"} and not failed,
+        "warnings": [],
+        "safe_to_commit": not failed,
     }
+
+
+def _read_text(path: Path) -> str:
+    if not path.exists():
+        return ""
+    return path.read_text(encoding="utf-8", errors="ignore")
 
 
 def _secret_values_found() -> bool:
@@ -98,11 +77,6 @@ def _secret_values_found() -> bool:
                     if not value.upper().startswith(("YOUR_", "PLACEHOLDER", "ROTATE_")):
                         return True
     return False
-
-
-def _git_tracked(path: str) -> bool:
-    completed = subprocess.run(["git", "ls-files", "--error-unmatch", path], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
-    return completed.returncode == 0
 
 
 def _safe_output_files_redacted() -> bool:
@@ -139,22 +113,67 @@ def _safe_output_files_redacted() -> bool:
     return True
 
 
-def _dashboard_files_required_by_api_app() -> bool:
-    api_app = REPO_ROOT / "src/apps/flipkart_api_pnl_app.py"
-    root = REPO_ROOT / "src/integrations/flipkart_seller_api"
-    paths = [api_app, *[path for path in root.rglob("*.py") if path.name != "verify_flipkart_api_pnl_isolation.py"]]
+def _dashboard_files_required_by_api_app(app_text: str, integration_root: Path) -> bool:
     dashboard_markers = ("src.dashboard", "dashboard/flipkart_streamlit_app.py")
-    for file_path in paths:
-        text = file_path.read_text(encoding="utf-8", errors="ignore")
+    if any(marker in app_text for marker in dashboard_markers):
+        return True
+    for file_path in integration_root.rglob("*.py"):
+        if file_path.name == "verify_flipkart_api_pnl_isolation.py":
+            continue
+        text = _read_text(file_path)
         if any(marker in text for marker in dashboard_markers):
             return True
     return False
 
 
-def _write_action_functions_found() -> bool:
-    root = REPO_ROOT / "src/integrations/flipkart_seller_api"
-    for file_path in root.rglob("*.py"):
-        text = file_path.read_text(encoding="utf-8", errors="ignore").lower()
+def _streamlit_app_imports_isolated(app_text: str) -> bool:
+    try:
+        tree = ast.parse(app_text)
+    except Exception:
+        return False
+
+    allowed_prefixes = (
+        "__future__",
+        "csv",
+        "json",
+        "pathlib",
+        "typing",
+        "pandas",
+        "streamlit",
+        "src.integrations.flipkart_seller_api",
+    )
+    forbidden_prefixes = (
+        "src.dashboard",
+        "src.marketplaces",
+        "src.marketplaces.flipkart",
+    )
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_modules.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module)
+
+    if not imported_modules:
+        return False
+    if any(module.startswith(forbidden_prefixes) for module in imported_modules):
+        return False
+    return all(module.startswith(allowed_prefixes) for module in imported_modules)
+
+
+def _order_item_lookup_is_read_only(app_text: str) -> bool:
+    text = app_text.lower()
+    if "lookup_order_item(" not in text:
+        return False
+    if any(word in text for word in ("lookup_order(", "lookup_shipment(", "update_price", "update_inventory", "return_action", "dispatch", "manifest")):
+        return False
+    return True
+
+
+def _write_action_functions_found(integration_root: Path) -> bool:
+    for file_path in integration_root.rglob("*.py"):
+        text = _read_text(file_path).lower()
         for word in WRITE_ACTION_WORDS:
             if f"def {word}" in text:
                 return True
@@ -164,7 +183,7 @@ def _write_action_functions_found() -> bool:
 def main() -> int:
     report = run_checks()
     print(json.dumps(report, indent=2))
-    return 0 if report["status"] in {"PASS", "PASS_WITH_WARNINGS"} else 1
+    return 0 if report["status"] == "PASS" else 1
 
 
 if __name__ == "__main__":

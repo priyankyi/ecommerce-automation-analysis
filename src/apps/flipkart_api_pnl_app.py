@@ -11,11 +11,13 @@ import pandas as pd
 import streamlit as st
 
 from src.integrations.flipkart_seller_api.config import load_config
+from src.integrations.flipkart_seller_api.orders import lookup_order_item
 
 
 PAGES = [
     "API Health",
-    "API Return Intelligence",
+    "API Return Intelligence Drilldown",
+    "Order Item Lookup",
     "API P&L",
 ]
 
@@ -77,6 +79,418 @@ def _safe_int(value: Any) -> int:
         return 0
 
 
+def _safe_text(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if text.lower() == "nan" else text
+
+
+def _format_percentage(value: Any) -> str:
+    if value in (None, ""):
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return ""
+    return f"{number:.2%}"
+
+
+def _load_required_outputs() -> dict[str, bool]:
+    required_files = [
+        RETURN_DETAIL_FILENAME,
+        RETURN_SUMMARY_FILENAME,
+        RETURN_RATE_SUMMARY_FILENAME,
+        OVERLAP_JSON_FILENAME,
+        MISSING_DENOMINATOR_FILENAME,
+        DENOMINATOR_SUMMARY_FILENAME,
+    ]
+    return {filename: (_output_dir() / filename).exists() for filename in required_files}
+
+
+def _show_return_intelligence_help() -> None:
+    st.info("Run return intelligence first.")
+    st.code(
+        ".\\run_flipkart_api_return_intelligence.ps1\n"
+        ".\\run_flipkart_api_order_denominator_wider.ps1\n"
+        ".\\run_flipkart_api_order_denominator_sku_targeted.ps1\n"
+        ".\\run_flipkart_api_return_rates.ps1",
+        language="powershell",
+    )
+
+
+def _contains_text(frame: pd.DataFrame, column: str, text: str) -> pd.Series:
+    if frame.empty or column not in frame.columns or not text:
+        return pd.Series([True] * len(frame), index=frame.index)
+    return frame[column].fillna("").astype(str).str.contains(text, case=False, na=False)
+
+
+def _apply_summary_filters(
+    frame: pd.DataFrame,
+    fsn_search: str,
+    sku_search: str,
+    return_source_filter: str,
+    denominator_status_filter: str,
+    risk_filter: list[str],
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+
+    filtered = frame.copy()
+    if fsn_search:
+        filtered = filtered[_contains_text(filtered, "fsn", fsn_search)]
+    if sku_search:
+        filtered = filtered[_contains_text(filtered, "sku", sku_search)]
+    if return_source_filter != "all" and "return_source" in filtered.columns:
+        filtered = filtered[filtered["return_source"].fillna("").astype(str).str.lower() == return_source_filter]
+    if denominator_status_filter != "all" and "denominator_status" in filtered.columns:
+        filtered = filtered[filtered["denominator_status"].fillna("").astype(str).str.upper() == denominator_status_filter]
+    if risk_filter:
+        risk_columns = [column for column in ("customer_return_risk_level", "courier_return_risk_level") if column in filtered.columns]
+        if risk_columns:
+            mask = pd.Series([False] * len(filtered), index=filtered.index)
+            for column in risk_columns:
+                mask = mask | filtered[column].fillna("").astype(str).isin(risk_filter)
+            filtered = filtered[mask]
+    return filtered
+
+
+def _apply_detail_filters(frame: pd.DataFrame, fsn_search: str, sku_search: str, return_source_filter: str) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    filtered = frame.copy()
+    if fsn_search:
+        filtered = filtered[_contains_text(filtered, "fsn", fsn_search)]
+    if sku_search:
+        filtered = filtered[_contains_text(filtered, "sku", sku_search)]
+    if return_source_filter != "all" and "return_source" in filtered.columns:
+        filtered = filtered[filtered["return_source"].fillna("").astype(str).str.lower() == return_source_filter]
+    return filtered
+
+
+def _display_rate_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+
+    display_frame = frame.copy()
+    rate_columns = ["customer_return_rate", "courier_return_rate", "total_return_rate"]
+    for index, row in display_frame.iterrows():
+        denominator_status = _safe_text(row.get("denominator_status")).upper()
+        for column in rate_columns:
+            value = row.get(column)
+            if denominator_status == "MISSING_DENOMINATOR" or value in (None, ""):
+                display_frame.at[index, column] = ""
+            else:
+                display_frame.at[index, column] = _format_percentage(value)
+    return display_frame
+
+
+def _find_order_lookup_detail(order_item_id: str) -> pd.DataFrame:
+    frame = _load_csv_frame(RETURN_DETAIL_FILENAME)
+    if frame.empty or "order_item_id" not in frame.columns:
+        return pd.DataFrame()
+    matches = frame[frame["order_item_id"].fillna("").astype(str) == order_item_id].copy()
+    return matches
+
+
+def _render_missing_output_help_if_needed() -> None:
+    loaded_flags = _load_required_outputs()
+    if not all(loaded_flags.values()):
+        _show_return_intelligence_help()
+
+
+def _render_status_cards(
+    safe_to_build_pnl: bool,
+    reports_status: str,
+    return_intelligence_status: str,
+    populated_rate_rows: int,
+    return_summary_rows: int,
+    missing_denominator_rows: int,
+    comments_found_count: int | None,
+) -> None:
+    coverage_text = f"{populated_rate_rows}/{return_summary_rows}" if return_summary_rows else "0/0"
+    coverage_percent = f"{(populated_rate_rows / return_summary_rows):.1%}" if return_summary_rows else "n/a"
+    status_cols = st.columns(6)
+    status_cols[0].metric("safe_to_build_pnl", str(bool(safe_to_build_pnl)).lower())
+    status_cols[1].metric("Reports API", reports_status)
+    status_cols[2].metric("Return Intelligence", return_intelligence_status)
+    status_cols[3].metric("Return % coverage", coverage_text)
+    status_cols[4].metric("Missing denominator rows", missing_denominator_rows)
+    status_cols[5].metric("Comments found", comments_found_count if comments_found_count is not None else "n/a")
+    st.caption(f"Coverage: {coverage_percent}")
+
+
+def _render_return_intelligence_drilldown(
+    detail_frame: pd.DataFrame,
+    summary_frame: pd.DataFrame,
+    denominator_frame: pd.DataFrame,
+    return_rate_frame: pd.DataFrame,
+    missing_denominator_frame: pd.DataFrame,
+    summary_json: dict[str, Any] | None,
+    overlap_json: dict[str, Any] | None,
+    return_rate_json: dict[str, Any] | None,
+    order_search_diagnostic: dict[str, Any] | None,
+    sku_targeted_diagnostic: dict[str, Any] | None,
+) -> None:
+    denominator_status = (
+        _safe_text((return_rate_json or {}).get("denominator_status"))
+        or _safe_text((summary_json or {}).get("denominator_status"))
+        or "MISSING_DENOMINATOR"
+    )
+    return_summary_rows = _safe_int((overlap_json or return_rate_json or {}).get("return_summary_rows")) or len(return_rate_frame)
+    populated_rate_rows = _safe_int((overlap_json or return_rate_json or {}).get("populated_rate_rows"))
+    missing_denominator_rows = _safe_int((overlap_json or return_rate_json or {}).get("missing_denominator_return_rows")) or len(missing_denominator_frame)
+    comments_found_count = (summary_json or {}).get("comments_found_count")
+    if comments_found_count is not None:
+        comments_found_count = _safe_int(comments_found_count)
+
+    reports_status = "blocked/unavailable"
+    if return_rate_json and _safe_text(return_rate_json.get("status")):
+        reports_status = "blocked/unavailable"
+    return_intelligence_status = "ready" if not detail_frame.empty or not summary_frame.empty or not return_rate_frame.empty else "not ready"
+    safe_to_build_pnl = False
+    _render_status_cards(
+        safe_to_build_pnl=safe_to_build_pnl,
+        reports_status=reports_status,
+        return_intelligence_status=return_intelligence_status,
+        populated_rate_rows=populated_rate_rows,
+        return_summary_rows=return_summary_rows,
+        missing_denominator_rows=missing_denominator_rows,
+        comments_found_count=comments_found_count,
+    )
+
+    st.caption(
+        "Customer return rate = product/listing/QC risk. Courier return rate = logistics/RTO risk. "
+        "Total return rate = operational pressure only. Return percentage is shown only when order denominator exists."
+    )
+
+    if not summary_json or not overlap_json or not return_rate_json:
+        _show_return_intelligence_help()
+    elif denominator_status == "MISSING_DENOMINATOR":
+        st.warning("Return counts/comments are available, but return % requires matching order denominator rows.")
+
+    st.caption(
+        f"Customer return rows: {_safe_int((summary_json or {}).get('customer_return_rows'))} | "
+        f"Courier return rows: {_safe_int((summary_json or {}).get('courier_return_rows'))} | "
+        f"Total return rows: {_safe_int((summary_json or {}).get('total_return_rows'))}"
+    )
+    if sku_targeted_diagnostic:
+        st.caption(
+            "SKU-targeted diagnostic: "
+            f"requested={sku_targeted_diagnostic.get('sku_count_requested', 0)} "
+            f"tested={sku_targeted_diagnostic.get('sku_count_tested', 0)} "
+            f"success={sku_targeted_diagnostic.get('sku_success_count', 0)} "
+            f"no_rows={sku_targeted_diagnostic.get('sku_no_rows_count', 0)} "
+            f"errors={sku_targeted_diagnostic.get('sku_error_count', 0)}"
+        )
+
+    if order_search_diagnostic:
+        best_variant = order_search_diagnostic.get("best_variant") or {}
+        st.subheader("Latest order search diagnostic")
+        st.json(
+            {
+                "successful_variants": order_search_diagnostic.get("successful_variants"),
+                "best_variant_found": bool(best_variant.get("name")),
+                "best_variant": {
+                    "name": best_variant.get("name") or "",
+                    "endpoint": best_variant.get("endpoint") or "",
+                    "order_item_rows_extracted": best_variant.get("order_item_rows_extracted") or 0,
+                },
+            }
+        )
+    else:
+        st.info("Run the order search diagnostic to populate the denominator search summary.")
+
+    fsn_search = st.text_input("FSN search text", key="api_return_intel_fsn_search")
+    sku_search = st.text_input("SKU search text", key="api_return_intel_sku_search")
+    return_source_filter = st.selectbox(
+        "Return source filter",
+        ["all", "customer_return", "courier_return"],
+        key="api_return_intel_return_source_filter",
+    )
+    denominator_status_filter = st.selectbox(
+        "Denominator status filter",
+        ["all", "READY", "MISSING_DENOMINATOR"],
+        key="api_return_intel_denominator_status_filter",
+    )
+    risk_values: list[str] = []
+    for column in ("customer_return_risk_level", "courier_return_risk_level"):
+        if column in return_rate_frame.columns:
+            risk_values.extend([_safe_text(value) for value in return_rate_frame[column].dropna().unique() if _safe_text(value)])
+    risk_options = sorted(set(risk_values))
+    selected_risks = st.multiselect(
+        "Risk filter",
+        risk_options,
+        default=risk_options,
+        key="api_return_intel_risk_filter",
+    ) if risk_options else []
+
+    if return_rate_frame.empty and detail_frame.empty and missing_denominator_frame.empty:
+        _show_return_intelligence_help()
+        return
+
+    filtered_summary = _apply_summary_filters(
+        return_rate_frame,
+        fsn_search=fsn_search,
+        sku_search=sku_search,
+        return_source_filter=return_source_filter,
+        denominator_status_filter=denominator_status_filter,
+        risk_filter=selected_risks,
+    )
+    filtered_detail = _apply_detail_filters(
+        detail_frame,
+        fsn_search=fsn_search,
+        sku_search=sku_search,
+        return_source_filter=return_source_filter,
+    )
+
+    st.subheader("FSN/SKU Summary Table")
+    if filtered_summary.empty:
+        st.info("No summary rows match the current filters.")
+    else:
+        summary_columns = [
+            "fsn",
+            "sku",
+            "product_title",
+            "customer_return_count",
+            "courier_return_count",
+            "total_return_count",
+            "order_item_count",
+            "customer_return_rate",
+            "courier_return_rate",
+            "total_return_rate",
+            "customer_return_risk_level",
+            "courier_return_risk_level",
+            "denominator_status",
+            "top_customer_return_reason",
+            "top_courier_return_reason",
+            "sample_comment_available",
+        ]
+        existing_summary_columns = [column for column in summary_columns if column in filtered_summary.columns]
+        display_summary = _display_rate_frame(filtered_summary[existing_summary_columns])
+        if "denominator_status" in display_summary.columns:
+            display_summary.loc[display_summary["denominator_status"].fillna("").astype(str).eq("MISSING_DENOMINATOR"), "denominator_status"] = "MISSING_DENOMINATOR"
+        st.dataframe(display_summary, use_container_width=True)
+
+    st.subheader("Return Detail Table")
+    if filtered_detail.empty:
+        st.info("No return detail rows match the current filters.")
+    else:
+        detail_columns = [
+            "return_source",
+            "return_id",
+            "order_item_id",
+            "order_id",
+            "sku",
+            "fsn",
+            "listing_id",
+            "product_title",
+            "return_reason",
+            "return_sub_reason",
+            "comments",
+            "comments_present",
+            "return_status",
+            "order_status",
+            "shipment_status",
+            "created_at",
+            "modified_at",
+            "join_status",
+        ]
+        existing_detail_columns = [column for column in detail_columns if column in filtered_detail.columns]
+        st.dataframe(filtered_detail[existing_detail_columns], use_container_width=True)
+
+    st.subheader("Missing Denominator Table")
+    if missing_denominator_frame.empty:
+        st.info("No missing denominator rows found.")
+    else:
+        missing_columns = [
+            "fsn",
+            "sku",
+            "customer_return_count",
+            "courier_return_count",
+            "total_return_count",
+            "denominator_status",
+            "top_customer_return_reason",
+            "top_courier_return_reason",
+        ]
+        existing_missing_columns = [column for column in missing_columns if column in missing_denominator_frame.columns]
+        st.dataframe(missing_denominator_frame[existing_missing_columns], use_container_width=True)
+
+    st.caption(
+        "Run helpers: "
+        ".\\run_flipkart_api_return_intelligence.ps1 | "
+        ".\\run_flipkart_api_order_denominator_wider.ps1 | "
+        ".\\run_flipkart_api_order_denominator_sku_targeted.ps1 | "
+        ".\\run_flipkart_api_return_rates.ps1"
+    )
+
+
+def _render_order_item_lookup() -> None:
+    st.subheader("Order Item Lookup")
+    order_item_id = st.text_input("order_item_id", key="api_order_item_lookup_input")
+    lookup_clicked = st.button("Lookup read-only live status", type="primary")
+
+    if lookup_clicked:
+        order_item_id = _safe_text(order_item_id)
+        if not order_item_id:
+            st.warning("Enter an order_item_id before looking up live status.")
+        else:
+            try:
+                st.session_state["api_order_item_lookup_result"] = {
+                    "order_item_id": order_item_id,
+                    "result": lookup_order_item(order_item_id),
+                }
+            except Exception as exc:  # pragma: no cover - defensive read-only guard
+                st.session_state["api_order_item_lookup_result"] = {
+                    "order_item_id": order_item_id,
+                    "result": {
+                        "status": "ERROR",
+                        "http_status": None,
+                        "message": f"Lookup failed: {exc.__class__.__name__}",
+                        "fields": {},
+                    },
+                }
+
+    lookup_state = st.session_state.get("api_order_item_lookup_result") or {}
+    if _safe_text(lookup_state.get("order_item_id")):
+        result = lookup_state.get("result") or {}
+        fields = result.get("fields") or {}
+        st.json(
+            {
+                "status": result.get("status"),
+                "http_status": result.get("http_status"),
+                "message": result.get("message"),
+                "order_item_id": fields.get("order_item_id") or _safe_text(lookup_state.get("order_item_id")),
+                "order_id": fields.get("order_id"),
+                "shipment_id": fields.get("shipment_id"),
+                "sku": fields.get("sku"),
+                "fsn": fields.get("fsn"),
+                "listing_id": fields.get("listing_id"),
+                "product_title": fields.get("product_title"),
+                "order_status": fields.get("order_status"),
+                "shipment_status": fields.get("shipment_status"),
+                "courier_return": fields.get("courier_return"),
+            }
+        )
+
+        local_detail = _find_order_lookup_detail(_safe_text(lookup_state.get("order_item_id")))
+        st.subheader("Local Return Detail Match")
+        if local_detail.empty:
+            st.info("No local return detail row found for this order_item_id.")
+        else:
+            local_columns = [
+                "return_source",
+                "return_reason",
+                "return_sub_reason",
+                "comments",
+                "return_status",
+                "created_at",
+                "modified_at",
+            ]
+            existing_local_columns = [column for column in local_columns if column in local_detail.columns]
+            st.dataframe(local_detail[existing_local_columns], use_container_width=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="Flipkart API P&L Console", layout="wide")
     st.title("Flipkart API P&L Console")
@@ -89,6 +503,8 @@ def main() -> None:
     config = load_config()
     page = st.sidebar.radio("Page", PAGES)
     st.sidebar.write(config.public_summary())
+
+    _render_missing_output_help_if_needed()
 
     audit_path = _output_dir() / AUDIT_FILENAME
     summary_json_path = _output_dir() / RETURN_SUMMARY_JSON_FILENAME
@@ -129,183 +545,23 @@ def main() -> None:
         st.info("P&L remains disabled because Reports API access is blocked or unavailable.")
         st.caption(f"Audit file: {AUDIT_FILENAME}")
 
-    elif page == "API Return Intelligence":
-        st.subheader("API Return Intelligence")
-        denominator_status = (return_rate_json or {}).get("denominator_status") or (denominator_json or {}).get("denominator_status") or "MISSING_DENOMINATOR"
-        denominator_mode_used = (return_rate_json or {}).get("denominator_mode") or (denominator_json or {}).get("denominator_mode") or (sku_targeted_diagnostic or {}).get("denominator_mode") or "MISSING_DENOMINATOR"
-        order_denominator_rows = _safe_int((denominator_json or {}).get("order_item_rows"))
-        return_summary_rows = _safe_int((overlap_json or return_rate_json or {}).get("return_summary_rows"))
-        denominator_summary_rows = _safe_int((overlap_json or return_rate_json or {}).get("denominator_summary_rows"))
-        overlap_sku_count = _safe_int((overlap_json or return_rate_json or {}).get("overlap_sku_count"))
-        overlap_fsn_count = _safe_int((overlap_json or return_rate_json or {}).get("overlap_fsn_count"))
-        overlap_before = _safe_int((overlap_json or return_rate_json or {}).get("overlap_before"))
-        overlap_after = _safe_int((overlap_json or return_rate_json or {}).get("overlap_after"))
-        populated_rate_rows = _safe_int((overlap_json or return_rate_json or {}).get("populated_rate_rows"))
-        missing_denominator_rows = _safe_int((overlap_json or return_rate_json or {}).get("missing_denominator_return_rows"))
-        customer_rate_populated = _safe_int((return_rate_json or {}).get("customer_return_rate_populated_count"))
-        courier_rate_populated = _safe_int((return_rate_json or {}).get("courier_return_rate_populated_count"))
-        wider_mode_order_rows = _safe_int((return_rate_json or denominator_json or {}).get("wider_mode_order_rows"))
-        sku_targeted_order_rows = _safe_int((return_rate_json or denominator_json or {}).get("sku_targeted_order_rows"))
-        if denominator_detail_frame is not None and not denominator_detail_frame.empty and "denominator_source" in denominator_detail_frame.columns:
-            wider_mode_order_rows = wider_mode_order_rows or int((denominator_detail_frame["denominator_source"].fillna("").isin(["wider", "standard"])).sum())
-            sku_targeted_order_rows = sku_targeted_order_rows or int((denominator_detail_frame["denominator_source"].fillna("") == "sku-targeted").sum())
-        customer_return_rows = _safe_int((summary_json or {}).get("customer_return_rows"))
-        courier_return_rows = _safe_int((summary_json or {}).get("courier_return_rows"))
-        total_return_rows = _safe_int((summary_json or {}).get("total_return_rows"))
-        comments_found_count = _safe_int((summary_json or {}).get("comments_found_count"))
+    elif page == "API Return Intelligence Drilldown":
+        st.subheader("API Return Intelligence Drilldown")
+        _render_return_intelligence_drilldown(
+            detail_frame=detail_frame,
+            summary_frame=summary_frame,
+            denominator_frame=denominator_frame,
+            return_rate_frame=return_rate_frame,
+            missing_denominator_frame=missing_denominator_frame,
+            summary_json=summary_json,
+            overlap_json=overlap_json,
+            return_rate_json=return_rate_json,
+            order_search_diagnostic=order_search_diagnostic,
+            sku_targeted_diagnostic=sku_targeted_diagnostic,
+        )
 
-        if missing_denominator_rows:
-            st.warning("Return counts/comments are available, but return % requires matching order denominator rows.")
-        elif denominator_status == "MISSING_DENOMINATOR":
-            st.warning("Return counts/comments are available, but return % requires matching order denominator rows.")
-        else:
-            st.success(f"Denominator status: {denominator_status}")
-
-        if return_rate_json:
-            st.caption(f"Date range: {return_rate_json.get('date_from') or ''} to {return_rate_json.get('date_to') or ''}")
-        else:
-            st.info("Run the return-rate build first to populate the safe output files.")
-
-        metric_cols = st.columns(10)
-        metric_cols[0].metric("Denominator mode", denominator_mode_used)
-        metric_cols[1].metric("Order denominator rows", order_denominator_rows)
-        metric_cols[2].metric("Wider rows", wider_mode_order_rows)
-        metric_cols[3].metric("SKU-targeted rows", sku_targeted_order_rows)
-        metric_cols[4].metric("Return summary rows", return_summary_rows)
-        metric_cols[5].metric("Denominator summary rows", denominator_summary_rows)
-        metric_cols[6].metric("Overlap SKU count", overlap_sku_count)
-        metric_cols[7].metric("Overlap FSN count", overlap_fsn_count)
-        metric_cols[8].metric("Populated rate rows", populated_rate_rows)
-        metric_cols[9].metric("Missing denominator rows", missing_denominator_rows)
-        extra_metric_cols = st.columns(4)
-        extra_metric_cols[0].metric("Customer rate rows", customer_rate_populated)
-        extra_metric_cols[1].metric("Courier rate rows", courier_rate_populated)
-        extra_metric_cols[2].metric("Overlap before", overlap_before)
-        extra_metric_cols[3].metric("Overlap after", overlap_after)
-
-        st.caption("Customer return % is product/listing/QC risk. Courier return % is logistics/RTO risk. Total return % is operational pressure only.")
-        st.caption(f"Customer return rows: {customer_return_rows} | Courier return rows: {courier_return_rows} | Total return rows: {total_return_rows} | Comments available: {comments_found_count}")
-        if sku_targeted_diagnostic:
-            st.caption(
-                "SKU-targeted diagnostic: "
-                f"requested={sku_targeted_diagnostic.get('sku_count_requested', 0)} "
-                f"tested={sku_targeted_diagnostic.get('sku_count_tested', 0)} "
-                f"success={sku_targeted_diagnostic.get('sku_success_count', 0)} "
-                f"no_rows={sku_targeted_diagnostic.get('sku_no_rows_count', 0)} "
-                f"errors={sku_targeted_diagnostic.get('sku_error_count', 0)}"
-            )
-
-        if order_search_diagnostic:
-            best_variant = order_search_diagnostic.get("best_variant") or {}
-            st.subheader("Latest order search diagnostic")
-            st.json(
-                {
-                    "successful_variants": order_search_diagnostic.get("successful_variants"),
-                    "best_variant_found": bool(best_variant.get("name")),
-                    "best_variant": {
-                        "name": best_variant.get("name") or "",
-                        "endpoint": best_variant.get("endpoint") or "",
-                        "order_item_rows_extracted": best_variant.get("order_item_rows_extracted") or 0,
-                    },
-                }
-            )
-        else:
-            st.info("Run the order search diagnostic to populate the denominator search summary.")
-
-        if return_rate_frame.empty:
-            st.info("No return-rate rows found yet.")
-        else:
-            st.subheader("Return rate summary")
-            rate_columns = [
-                "fsn",
-                "sku",
-                "product_title",
-                "denominator_status",
-                "order_item_count",
-                "customer_return_count",
-                "courier_return_count",
-                "total_return_count",
-                "customer_return_rate",
-                "courier_return_rate",
-                "total_return_rate",
-                "customer_return_risk_level",
-                "courier_return_risk_level",
-                "total_return_pressure_level",
-                "denominator_status",
-            ]
-            existing_rate_columns = [column for column in rate_columns if column in return_rate_frame.columns]
-            st.dataframe(return_rate_frame[existing_rate_columns], use_container_width=True)
-
-        if denominator_frame.empty:
-            st.info("No denominator summary rows found yet.")
-        else:
-            st.subheader("Order denominator summary")
-            st.dataframe(denominator_frame, use_container_width=True)
-
-        if not missing_denominator_frame.empty:
-            st.subheader("Missing denominator rows")
-            missing_columns = [
-                "fsn",
-                "sku",
-                "product_title",
-                "denominator_status",
-                "customer_return_count",
-                "courier_return_count",
-                "total_return_count",
-                "top_customer_return_reason",
-                "top_courier_return_reason",
-            ]
-            existing_missing_columns = [column for column in missing_columns if column in missing_denominator_frame.columns]
-            st.dataframe(missing_denominator_frame[existing_missing_columns], use_container_width=True)
-
-        if detail_frame.empty:
-            st.info("No detail rows found yet.")
-        else:
-            st.subheader("Detail comments and reasons")
-            detail_columns = [
-                "return_source",
-                "return_id",
-                "order_item_id",
-                "sku",
-                "fsn",
-                "product_title",
-                "return_reason",
-                "return_sub_reason",
-                "comments",
-                "comments_present",
-                "join_status",
-            ]
-            existing_columns = [column for column in detail_columns if column in detail_frame.columns]
-            st.dataframe(detail_frame[existing_columns], use_container_width=True)
-
-        if not denominator_detail_frame.empty and "denominator_source" in denominator_detail_frame.columns:
-            st.subheader("Denominator detail")
-            denominator_columns = [
-                "denominator_source",
-                "denominator_target_sku",
-                "order_item_id",
-                "order_id",
-                "shipment_id",
-                "sku",
-                "fsn",
-                "listing_id",
-                "product_title",
-                "order_date",
-                "order_status",
-                "shipment_status",
-                "courier_return",
-                "quantity",
-                "fetched_at",
-            ]
-            existing_denominator_columns = [column for column in denominator_columns if column in denominator_detail_frame.columns]
-            st.dataframe(denominator_detail_frame[existing_denominator_columns], use_container_width=True)
-
-        st.caption(f"Summary JSON: {RETURN_SUMMARY_JSON_FILENAME}")
-        st.caption(f"Denominator summary JSON: {DENOMINATOR_JSON_FILENAME}")
-        st.caption(f"Return-rate JSON: {RETURN_RATE_JSON_FILENAME}")
-        st.caption(f"SKU-targeted diagnostic JSON: {SKU_TARGETED_DIAGNOSTIC_JSON_FILENAME}")
-        st.caption(f"Order search diagnostic JSON: {ORDER_SEARCH_DIAGNOSTIC_FILENAME}")
-        st.caption(f"Detail CSV: {RETURN_DETAIL_FILENAME}")
+    elif page == "Order Item Lookup":
+        _render_order_item_lookup()
 
     else:
         st.subheader("API P&L")
