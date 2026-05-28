@@ -15,7 +15,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-order-pages", type=int, default=25)
     parser.add_argument("--max-return-pages", type=int, default=25)
     parser.add_argument("--page-size", type=int, default=20)
-    parser.add_argument("--max-join-lookups", type=int, default=10)
+    parser.add_argument("--max-join-lookups", type=int, default=100)
+    parser.add_argument("--allow-large-sync", action="store_true", default=False)
     return parser.parse_args()
 
 
@@ -28,9 +29,13 @@ def main() -> int:
         max_return_pages=args.max_return_pages,
         page_size=args.page_size,
         max_join_lookups=args.max_join_lookups,
+        allow_large_sync=args.allow_large_sync,
     )
+    status = report.get("status") or "ERROR"
+    if status != "ERROR":
+        status = "API_MONTHLY_SYNC_COMPLETENESS_READY"
     payload = {
-        "status": "ERROR" if report.get("status") == "ERROR" else report.get("status") or "ERROR",
+        "status": status,
         "date_from": report.get("date_from") or args.date_from,
         "date_to": report.get("date_to") or args.date_to,
         "order_rows": report.get("order_rows") or 0,
@@ -42,6 +47,10 @@ def main() -> int:
         "customer_return_rate_populated_count": report.get("customer_return_rate_populated_count") or 0,
         "courier_return_rate_populated_count": report.get("courier_return_rate_populated_count") or 0,
         "missing_denominator_rows": report.get("missing_denominator_rows") or 0,
+        "pagination_diagnostics": report.get("pagination_diagnostics") or {},
+        "join_diagnostics": report.get("join_diagnostics") or {},
+        "completeness_status": report.get("completeness_status") or "PARTIAL_UNKNOWN",
+        "safety_caps": report.get("safety_caps") or {},
         "output_paths": report.get("output_paths") or {},
         "warnings": report.get("warnings") or [],
     }

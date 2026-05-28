@@ -126,11 +126,79 @@ def _safe_float(value: Any) -> float | None:
         return None
 
 
+def _safe_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = _safe_text(value).lower()
+    if text in {"true", "1", "yes", "y"}:
+        return True
+    if text in {"false", "0", "no", "n", ""}:
+        return False
+    return False
+
+
 def _pick(payload: dict[str, Any], *names: str) -> Any:
     for name in names:
         if name in payload:
             return payload.get(name)
     return None
+
+
+def _find_first_value(payload: Any, names: tuple[str, ...]) -> Any:
+    if isinstance(payload, dict):
+        for name in names:
+            if name in payload and payload.get(name) not in (None, ""):
+                return payload.get(name)
+        for value in payload.values():
+            found = _find_first_value(value, names)
+            if found not in (None, ""):
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _find_first_value(item, names)
+            if found not in (None, ""):
+                return found
+    return None
+
+
+def _pagination_metadata(payload: Any) -> dict[str, Any]:
+    next_url = _safe_text(_find_first_value(payload, ("nextUrl", "nextPageUrl", "nextPageURL", "next_url", "next_page_url")))
+    has_more = _safe_bool(_find_first_value(payload, ("hasMore", "has_more", "moreAvailable", "more_available")))
+    page_token = _safe_text(
+        _find_first_value(payload, ("nextPageToken", "nextToken", "pageToken", "paginationToken", "cursor", "page_token"))
+    )
+    pagination_mode = "next_url" if next_url else "page_token" if page_token else "single_page"
+    return {
+        "next_url": next_url,
+        "has_more": has_more,
+        "page_token": page_token,
+        "pagination_mode": pagination_mode,
+    }
+
+
+def _inject_pagination_token(body: dict[str, Any], token: str) -> dict[str, Any]:
+    if not token:
+        return dict(body)
+    request_body = json.loads(json.dumps(body))
+    pagination = request_body.get("pagination")
+    if not isinstance(pagination, dict):
+        pagination = {}
+        request_body["pagination"] = pagination
+    for key in ("pageToken", "nextPageToken", "paginationToken", "cursor"):
+        pagination[key] = token
+    return request_body
+
+
+def _resolve_next_url(base_path: str, next_url: str) -> str:
+    if not next_url:
+        return ""
+    if next_url.startswith("http://") or next_url.startswith("https://"):
+        return next_url
+    if next_url.startswith("/sellers/v2/"):
+        return next_url
+    if base_path.startswith("/sellers/v2/") and next_url.startswith("/"):
+        return "/sellers/v2" + next_url
+    return next_url
 
 
 def _extract_dict_records(payload: Any) -> list[dict[str, Any]]:
@@ -282,9 +350,9 @@ def _normalize_return_row(source: str, row: dict[str, Any]) -> dict[str, Any] | 
     }
 
 
-def _dedupe_rows(rows: list[dict[str, Any]], primary_key: str) -> list[dict[str, Any]]:
+def _dedupe_rows(rows: list[dict[str, Any]], primary_key: str, fallback_fields: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     seen_primary: set[str] = set()
-    seen_fallback: set[tuple[str, str, str, str]] = set()
+    seen_fallback: set[tuple[str, ...]] = set()
     deduped: list[dict[str, Any]] = []
     for row in rows:
         primary_value = _safe_text(row.get(primary_key))
@@ -294,12 +362,14 @@ def _dedupe_rows(rows: list[dict[str, Any]], primary_key: str) -> list[dict[str,
             seen_primary.add(primary_value)
             deduped.append(row)
             continue
-        fallback = (
-            _safe_text(row.get("order_id")),
-            _safe_text(row.get("shipment_id")),
-            _safe_text(row.get("sku")),
-            _safe_text(row.get("fsn")),
-        )
+        fallback = tuple(_safe_text(row.get(field)) for field in fallback_fields if field)
+        if not fallback:
+            fallback = (
+                _safe_text(row.get("order_id")),
+                _safe_text(row.get("shipment_id")),
+                _safe_text(row.get("sku")),
+                _safe_text(row.get("fsn")),
+            )
         if fallback in seen_fallback:
             continue
         seen_fallback.add(fallback)
@@ -315,80 +385,159 @@ def _read_only_paginated_fetch(
     initial_params: dict[str, Any] | None = None,
     initial_json_body: dict[str, Any] | None = None,
     max_pages: int,
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
+    diagnostics = {
+        "pages_requested": 0,
+        "pages_fetched": 0,
+        "rows_fetched": 0,
+        "has_more_seen": False,
+        "next_url_seen": False,
+        "cap_reached": False,
+        "fetch_complete": False,
+        "pagination_mode": "single_page",
+    }
     next_url: str | None = None
+    next_token: str = ""
     request_json = dict(initial_json_body or {})
     request_params = dict(initial_params or {})
+    source_label = path
+    unresolved_incomplete = False
 
     for page_number in range(1, max(1, max_pages) + 1):
+        diagnostics["pages_requested"] += 1
         if page_number == 1:
             result = client.request(method, path, params=request_params or None, json_body=request_json or None)
         else:
-            if not next_url:
+            if next_url:
+                result = client.get(_resolve_next_url(path, next_url))
+            elif next_token:
+                if method.upper() == "POST":
+                    result = client.request(method, path, json_body=_inject_pagination_token(request_json, next_token))
+                else:
+                    token_params = dict(request_params)
+                    token_params.update({"pageToken": next_token, "nextPageToken": next_token, "paginationToken": next_token, "cursor": next_token})
+                    result = client.request(method, path, params=token_params)
+            else:
+                unresolved_incomplete = True
                 break
-            result = client.get(next_url)
 
         payload = result.get("data")
         if method.upper() == "POST":
-            records = _flatten_order_item_records(payload)
+            page_records = _flatten_order_item_records(payload)
         else:
-            records = _flatten_return_records(payload)
+            page_records = _flatten_return_records(payload)
 
-        if result.get("status") != "READY" and not records:
-            warnings.append(f"{path} was unavailable for read-only monthly sync.")
-            break
-        if not records:
-            break
-        rows.extend(records)
-
-        payload_dict = payload if isinstance(payload, dict) else {}
-        next_url = _safe_text(payload_dict.get("nextPageUrl") or payload_dict.get("nextPageURL"))
-        if not next_url:
+        if result.get("status") != "READY" and not page_records:
+            warnings.append(f"{source_label} was unavailable for read-only monthly sync.")
+            unresolved_incomplete = True
             break
 
-    return rows, warnings
+        diagnostics["pages_fetched"] += 1
+        diagnostics["rows_fetched"] += len(page_records)
+        rows.extend(page_records)
+
+        pagination = _pagination_metadata(payload)
+        diagnostics["has_more_seen"] = diagnostics["has_more_seen"] or pagination["has_more"]
+        diagnostics["next_url_seen"] = diagnostics["next_url_seen"] or bool(pagination["next_url"])
+        diagnostics["pagination_mode"] = pagination["pagination_mode"] if diagnostics["pagination_mode"] == "single_page" else diagnostics["pagination_mode"]
+        next_url = pagination["next_url"]
+        next_token = pagination["page_token"]
+
+        if pagination["has_more"] and not next_url and not next_token:
+            warnings.append("hasMore true but nextUrl missing; fetch may be incomplete.")
+            unresolved_incomplete = True
+            break
+
+        if not next_url and not next_token:
+            break
+
+        if page_number >= max(1, max_pages):
+            diagnostics["cap_reached"] = True
+            unresolved_incomplete = True
+            break
+
+        if page_number == 1 and pagination["pagination_mode"] != "single_page":
+            diagnostics["pagination_mode"] = pagination["pagination_mode"]
+
+    if diagnostics["cap_reached"]:
+        warnings.append(f"Maximum page cap of {max_pages} reached for {source_label}.")
+    diagnostics["fetch_complete"] = not diagnostics["cap_reached"] and not unresolved_incomplete and not (
+        diagnostics["has_more_seen"] and not diagnostics["next_url_seen"] and not next_token
+    )
+    return rows, diagnostics, warnings
 
 
-def _extract_order_search_rows(date_from: str | None, date_to: str | None, max_pages: int, page_size: int) -> tuple[list[dict[str, Any]], list[str]]:
+def _extract_order_search_rows(
+    date_from: str | None,
+    date_to: str | None,
+    max_pages: int,
+    page_size: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     client = FlipkartApiClient()
     safe_page_size = _safe_page_size(page_size, 20)
-    raw_rows, warnings = _read_only_paginated_fetch(
+    raw_rows, diagnostics, warnings = _read_only_paginated_fetch(
         client,
         method="POST",
         path="/sellers/v2/orders/search",
         initial_json_body=_order_request_body(date_from, date_to, safe_page_size),
         max_pages=max_pages,
     )
-    normalized_rows = []
+    normalized_rows: list[dict[str, Any]] = []
     for row in raw_rows:
         normalized = _normalize_order_row(row)
         if normalized:
             normalized_rows.append(normalized)
-    return _dedupe_rows(normalized_rows, "order_item_id"), warnings
+    deduped_rows = _dedupe_rows(normalized_rows, "order_item_id")
+    diagnostics.update(
+        {
+            "rows_fetched": len(normalized_rows),
+            "rows_returned": len(deduped_rows),
+            "pagination_mode": diagnostics.get("pagination_mode") or "single_page",
+        }
+    )
+    return deduped_rows, diagnostics, warnings
 
 
-def _extract_return_rows(source: str, date_from: str | None, date_to: str | None, max_pages: int, page_size: int) -> tuple[list[dict[str, Any]], list[str]]:
+def _extract_return_rows(
+    source: str,
+    date_from: str | None,
+    date_to: str | None,
+    max_pages: int,
+    page_size: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     client = FlipkartApiClient()
     safe_page_size = _safe_page_size(page_size, 25)
-    raw_rows, warnings = _read_only_paginated_fetch(
+    raw_rows, diagnostics, warnings = _read_only_paginated_fetch(
         client,
         method="GET",
         path="/sellers/v2/returns",
         initial_params=_return_request_params(source, date_from, date_to, safe_page_size),
         max_pages=max_pages,
     )
-    normalized_rows = []
+    normalized_rows: list[dict[str, Any]] = []
     for row in raw_rows:
         normalized = _normalize_return_row(source, row)
         if normalized:
             normalized_rows.append(normalized)
-    return _dedupe_rows(normalized_rows, "return_id"), warnings
+    deduped_rows = _dedupe_rows(
+        normalized_rows,
+        "return_id",
+        fallback_fields=("return_source", "order_item_id", "order_id", "tracking_id", "return_reason"),
+    )
+    diagnostics.update(
+        {
+            "rows_fetched": len(normalized_rows),
+            "rows_returned": len(deduped_rows),
+            "pagination_mode": diagnostics.get("pagination_mode") or "single_page",
+        }
+    )
+    return deduped_rows, diagnostics, warnings
 
 
 def sync_orders_for_date_range(date_from: str | None, date_to: str | None, max_pages: int = 25, page_size: int = 20) -> pd.DataFrame:
-    rows, _warnings = _extract_order_search_rows(date_from, date_to, max_pages=max_pages, page_size=page_size)
+    rows, _diagnostics, _warnings = _extract_order_search_rows(date_from, date_to, max_pages=max_pages, page_size=page_size)
     frame = pd.DataFrame(rows, columns=ORDER_DETAIL_COLUMNS)
     if frame.empty:
         return pd.DataFrame(columns=ORDER_DETAIL_COLUMNS)
@@ -396,8 +545,8 @@ def sync_orders_for_date_range(date_from: str | None, date_to: str | None, max_p
 
 
 def sync_returns_for_date_range(date_from: str | None, date_to: str | None, max_pages: int = 25, page_size: int = 25) -> pd.DataFrame:
-    customer_rows, _customer_warnings = _extract_return_rows("customer_return", date_from, date_to, max_pages=max_pages, page_size=page_size)
-    courier_rows, _courier_warnings = _extract_return_rows("courier_return", date_from, date_to, max_pages=max_pages, page_size=page_size)
+    customer_rows, _customer_diag, _customer_warnings = _extract_return_rows("customer_return", date_from, date_to, max_pages=max_pages, page_size=page_size)
+    courier_rows, _courier_diag, _courier_warnings = _extract_return_rows("courier_return", date_from, date_to, max_pages=max_pages, page_size=page_size)
     rows = customer_rows + courier_rows
     frame = pd.DataFrame(rows, columns=RETURN_DETAIL_COLUMNS[: len(RETURN_DETAIL_COLUMNS)])
     if frame.empty:
@@ -422,18 +571,38 @@ def _order_lookup_map(orders_df: pd.DataFrame) -> dict[str, dict[str, Any]]:
     return lookup
 
 
-def join_returns_to_orders(orders_df: pd.DataFrame, returns_df: pd.DataFrame, max_join_lookups: int = 10) -> pd.DataFrame:
+def join_returns_to_orders(
+    orders_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    max_join_lookups: int = 10,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    diagnostics = {
+        "return_rows_needing_join": 0,
+        "join_lookups_attempted": 0,
+        "join_success_count": 0,
+        "join_missing_count": 0,
+        "join_cap_reached": False,
+        "max_join_lookups": max(0, int(max_join_lookups or 0)),
+    }
     if returns_df.empty:
-        return pd.DataFrame(columns=RETURN_DETAIL_COLUMNS)
+        return pd.DataFrame(columns=RETURN_DETAIL_COLUMNS), diagnostics
 
     order_lookup = _order_lookup_map(orders_df)
     joined_rows: list[dict[str, Any]] = []
     live_lookup_cache: dict[str, dict[str, Any]] = {}
-    live_lookup_cap = max(0, int(max_join_lookups or 0))
+    live_lookup_cap = diagnostics["max_join_lookups"]
+    lookup_targets_seen: set[str] = set()
 
     for _, row in returns_df.iterrows():
         merged = row.to_dict()
         order_item_id = _safe_text(merged.get("order_item_id"))
+        missing_order_fields = any(
+            not _safe_text(merged.get(column))
+            for column in ("order_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return")
+        )
+        if order_item_id and missing_order_fields:
+            diagnostics["return_rows_needing_join"] += 1
+
         join_status = "MISSING_ORDER_ITEM_ID"
         order_row = order_lookup.get(order_item_id) if order_item_id else None
 
@@ -446,7 +615,9 @@ def join_returns_to_orders(orders_df: pd.DataFrame, returns_df: pd.DataFrame, ma
             if order_item_id in live_lookup_cache:
                 live_row = live_lookup_cache[order_item_id]
                 join_status = live_row.get("join_status", "LIVE_LOOKUP_HIT")
-            elif len(live_lookup_cache) < live_lookup_cap:
+            elif len(lookup_targets_seen) < live_lookup_cap:
+                lookup_targets_seen.add(order_item_id)
+                diagnostics["join_lookups_attempted"] += 1
                 live_result = lookup_order_item(order_item_id)
                 fields = live_result.get("fields") or {}
                 live_row = {
@@ -463,6 +634,7 @@ def join_returns_to_orders(orders_df: pd.DataFrame, returns_df: pd.DataFrame, ma
                 live_lookup_cache[order_item_id] = live_row
                 join_status = live_row["join_status"]
             else:
+                diagnostics["join_cap_reached"] = True
                 live_row = {}
                 join_status = "LIVE_LOOKUP_LIMIT_REACHED"
 
@@ -473,12 +645,17 @@ def join_returns_to_orders(orders_df: pd.DataFrame, returns_df: pd.DataFrame, ma
             join_status = "MISSING_ORDER_ITEM_ID"
 
         merged["join_status"] = join_status
+        if join_status in {"ORDER_JOINED", "LIVE_LOOKUP_HIT"}:
+            diagnostics["join_success_count"] += 1
+        else:
+            diagnostics["join_missing_count"] += 1
         for column in RETURN_DETAIL_COLUMNS:
             if column not in merged:
                 merged[column] = ""
         joined_rows.append({column: merged.get(column, "") for column in RETURN_DETAIL_COLUMNS})
 
-    return pd.DataFrame(joined_rows, columns=RETURN_DETAIL_COLUMNS)
+    diagnostics["join_cap_reached"] = diagnostics["join_cap_reached"] or (live_lookup_cap > 0 and diagnostics["join_lookups_attempted"] >= live_lookup_cap and diagnostics["join_missing_count"] > 0)
+    return pd.DataFrame(joined_rows, columns=RETURN_DETAIL_COLUMNS), diagnostics
 
 
 def _status_text(row: dict[str, Any]) -> str:
@@ -573,8 +750,7 @@ def build_monthly_fsn_sku_summary(orders_df: pd.DataFrame, returns_df: pd.DataFr
     if returns_df.empty and orders_df.empty:
         return pd.DataFrame(columns=SUMMARY_COLUMNS)
 
-    joined_returns_df = join_returns_to_orders(orders_df, returns_df, max_join_lookups=0)
-    joined_return_rows = joined_returns_df.to_dict("records") if not joined_returns_df.empty else []
+    joined_return_rows = returns_df.to_dict("records") if not returns_df.empty else []
     order_rows = orders_df.to_dict("records") if not orders_df.empty else []
 
     grouped_orders: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
@@ -695,6 +871,24 @@ def _read_csv_frame(path: Path, columns: list[str]) -> pd.DataFrame:
     return frame[columns].copy()
 
 
+def _compute_completeness_status(pagination_diagnostics: dict[str, Any], join_diagnostics: dict[str, Any], warnings: list[str]) -> str:
+    if any(_safe_bool(pagination_diagnostics.get(key)) for key in ("order_cap_reached", "customer_return_cap_reached", "courier_return_cap_reached")):
+        return "PARTIAL_CAP_REACHED"
+    if _safe_bool(join_diagnostics.get("join_cap_reached")):
+        return "PARTIAL_JOIN_CAP_REACHED"
+    if any("hasMore true but nextUrl missing" in warning for warning in warnings):
+        return "PARTIAL_NEXT_URL_MISSING"
+
+    required_fetch_keys = (
+        "order_fetch_complete",
+        "customer_return_fetch_complete",
+        "courier_return_fetch_complete",
+    )
+    if not all(_safe_bool(pagination_diagnostics.get(key)) for key in required_fetch_keys):
+        return "PARTIAL_UNKNOWN"
+    return "COMPLETE_WITHIN_CAPS"
+
+
 def _summary_json_from_frame(
     summary_frame: pd.DataFrame,
     date_from: str | None,
@@ -706,6 +900,10 @@ def _summary_json_from_frame(
     joined_rows: int,
     warnings: list[str],
     output_paths: dict[str, str],
+    pagination_diagnostics: dict[str, Any],
+    join_diagnostics: dict[str, Any],
+    completeness_status: str,
+    safety_caps: dict[str, Any],
 ) -> dict[str, Any]:
     if summary_frame.empty:
         summary_rows = []
@@ -736,6 +934,10 @@ def _summary_json_from_frame(
         "pnl_unavailable_count": pnl_unavailable_count,
         "warnings": warnings,
         "output_paths": output_paths,
+        "pagination_diagnostics": pagination_diagnostics,
+        "join_diagnostics": join_diagnostics,
+        "completeness_status": completeness_status,
+        "safety_caps": safety_caps,
         "calculated_at": utc_now(),
     }
     return payload
@@ -747,12 +949,63 @@ def run_monthly_sync_pipeline(
     max_order_pages: int = 25,
     max_return_pages: int = 25,
     page_size: int = 20,
-    max_join_lookups: int = 10,
+    max_join_lookups: int = 100,
+    allow_large_sync: bool = False,
 ) -> dict[str, Any]:
+    if not allow_large_sync and (
+        max_order_pages > 50 or max_return_pages > 50 or max_join_lookups > 500
+    ):
+        message = "Large sync requires --allow-large-sync."
+        return {
+            "status": "ERROR",
+            "date_from": date_from or "",
+            "date_to": date_to or "",
+            "order_rows": 0,
+            "return_rows": 0,
+            "customer_return_rows": 0,
+            "courier_return_rows": 0,
+            "joined_return_rows": 0,
+            "summary_rows": 0,
+            "customer_return_rate_populated_count": 0,
+            "courier_return_rate_populated_count": 0,
+            "missing_denominator_rows": 0,
+            "warnings": [message],
+            "message": message,
+            "output_paths": {},
+            "pagination_diagnostics": {},
+            "join_diagnostics": {},
+            "completeness_status": "PARTIAL_UNKNOWN",
+            "safety_caps": {
+                "max_order_pages": max_order_pages,
+                "max_return_pages": max_return_pages,
+                "page_size": page_size,
+                "max_join_lookups": max_join_lookups,
+                "allow_large_sync": allow_large_sync,
+            },
+        }
+
     config = load_config()
-    orders_df = sync_orders_for_date_range(date_from, date_to, max_pages=max_order_pages, page_size=page_size)
-    returns_df = sync_returns_for_date_range(date_from, date_to, max_pages=max_return_pages, page_size=page_size)
-    joined_returns_df = join_returns_to_orders(orders_df, returns_df, max_join_lookups=max_join_lookups)
+    order_rows, order_diag, order_warnings = _extract_order_search_rows(date_from, date_to, max_pages=max_order_pages, page_size=page_size)
+    customer_rows, customer_diag, customer_warnings = _extract_return_rows("customer_return", date_from, date_to, max_pages=max_return_pages, page_size=page_size)
+    courier_rows, courier_diag, courier_warnings = _extract_return_rows("courier_return", date_from, date_to, max_pages=max_return_pages, page_size=page_size)
+
+    orders_df = pd.DataFrame(order_rows, columns=ORDER_DETAIL_COLUMNS)
+    if orders_df.empty:
+        orders_df = pd.DataFrame(columns=ORDER_DETAIL_COLUMNS)
+    else:
+        orders_df = orders_df[ORDER_DETAIL_COLUMNS].copy()
+
+    return_rows = customer_rows + courier_rows
+    returns_df = pd.DataFrame(return_rows, columns=RETURN_DETAIL_COLUMNS)
+    if returns_df.empty:
+        returns_df = pd.DataFrame(columns=RETURN_DETAIL_COLUMNS)
+    else:
+        for column in RETURN_DETAIL_COLUMNS:
+            if column not in returns_df.columns:
+                returns_df[column] = ""
+        returns_df = returns_df[RETURN_DETAIL_COLUMNS].copy()
+
+    joined_returns_df, join_diagnostics = join_returns_to_orders(orders_df, returns_df, max_join_lookups=max_join_lookups)
     summary_df = build_monthly_fsn_sku_summary(orders_df, joined_returns_df, date_from, date_to)
 
     orders_path = config.output_dir / MONTHLY_ORDERS_DETAIL_FILENAME
@@ -767,6 +1020,9 @@ def run_monthly_sync_pipeline(
 
     joined_return_rows = int(len(joined_returns_df.index))
     warnings: list[str] = []
+    warnings.extend(order_warnings)
+    warnings.extend(customer_warnings)
+    warnings.extend(courier_warnings)
     if orders_df.empty:
         warnings.append("No order rows were returned for the selected date range.")
     if returns_df.empty:
@@ -779,6 +1035,51 @@ def run_monthly_sync_pipeline(
         warnings.append("Some summary rows only have a partial denominator.")
     if any(_safe_text(row.get("denominator_status")).upper() == "MISSING_DENOMINATOR" for row in summary_df.to_dict("records")):
         warnings.append("Some summary rows are missing a denominator.")
+
+    customer_return_rows = int(returns_df["return_source"].fillna("").astype(str).eq("customer_return").sum()) if not returns_df.empty and "return_source" in returns_df.columns else 0
+    courier_return_rows = int(returns_df["return_source"].fillna("").astype(str).eq("courier_return").sum()) if not returns_df.empty and "return_source" in returns_df.columns else 0
+    pagination_diagnostics = {
+        "order_pages_requested": order_diag.get("pages_requested", 0),
+        "order_pages_fetched": order_diag.get("pages_fetched", 0),
+        "order_rows_fetched": order_diag.get("rows_fetched", 0),
+        "order_has_more_seen": bool(order_diag.get("has_more_seen", False)),
+        "order_next_url_seen": bool(order_diag.get("next_url_seen", False)),
+        "order_cap_reached": bool(order_diag.get("cap_reached", False)),
+        "order_pagination_mode": order_diag.get("pagination_mode", "single_page"),
+        "order_fetch_complete": bool(order_diag.get("fetch_complete", False)),
+        "customer_return_pages_requested": customer_diag.get("pages_requested", 0),
+        "customer_return_pages_fetched": customer_diag.get("pages_fetched", 0),
+        "customer_return_rows_fetched": customer_diag.get("rows_fetched", 0),
+        "customer_return_has_more_seen": bool(customer_diag.get("has_more_seen", False)),
+        "customer_return_next_url_seen": bool(customer_diag.get("next_url_seen", False)),
+        "customer_return_cap_reached": bool(customer_diag.get("cap_reached", False)),
+        "customer_return_fetch_complete": bool(customer_diag.get("fetch_complete", False)),
+        "customer_return_pagination_mode": customer_diag.get("pagination_mode", "single_page"),
+        "courier_return_pages_requested": courier_diag.get("pages_requested", 0),
+        "courier_return_pages_fetched": courier_diag.get("pages_fetched", 0),
+        "courier_return_rows_fetched": courier_diag.get("rows_fetched", 0),
+        "courier_return_has_more_seen": bool(courier_diag.get("has_more_seen", False)),
+        "courier_return_next_url_seen": bool(courier_diag.get("next_url_seen", False)),
+        "courier_return_cap_reached": bool(courier_diag.get("cap_reached", False)),
+        "courier_return_fetch_complete": bool(courier_diag.get("fetch_complete", False)),
+        "courier_return_pagination_mode": courier_diag.get("pagination_mode", "single_page"),
+    }
+    join_diagnostics = {
+        "return_rows_needing_join": join_diagnostics.get("return_rows_needing_join", 0),
+        "join_lookups_attempted": join_diagnostics.get("join_lookups_attempted", 0),
+        "join_success_count": join_diagnostics.get("join_success_count", 0),
+        "join_missing_count": join_diagnostics.get("join_missing_count", 0),
+        "join_cap_reached": bool(join_diagnostics.get("join_cap_reached", False)),
+        "max_join_lookups": join_diagnostics.get("max_join_lookups", max_join_lookups),
+    }
+    completeness_status = _compute_completeness_status(pagination_diagnostics, join_diagnostics, warnings)
+    safety_caps = {
+        "max_order_pages": max_order_pages,
+        "max_return_pages": max_return_pages,
+        "page_size": page_size,
+        "max_join_lookups": max_join_lookups,
+        "allow_large_sync": allow_large_sync,
+    }
 
     summary_json_payload = {
         "status": "SUCCESS_WITH_WARNINGS" if warnings else "SUCCESS",
@@ -793,6 +1094,10 @@ def run_monthly_sync_pipeline(
             "monthly_summary_json": str(summary_json_path),
             "monthly_run_summary_json": str(run_summary_path),
         },
+        "pagination_diagnostics": pagination_diagnostics,
+        "join_diagnostics": join_diagnostics,
+        "completeness_status": completeness_status,
+        "safety_caps": safety_caps,
     }
     _write_json(summary_json_path, summary_json_payload)
 
@@ -802,11 +1107,15 @@ def run_monthly_sync_pipeline(
         date_to,
         orders_rows=int(len(orders_df.index)),
         returns_rows=int(len(returns_df.index)),
-        customer_return_rows=int(returns_df["return_source"].fillna("").astype(str).eq("customer_return").sum()) if not returns_df.empty and "return_source" in returns_df.columns else 0,
-        courier_return_rows=int(returns_df["return_source"].fillna("").astype(str).eq("courier_return").sum()) if not returns_df.empty and "return_source" in returns_df.columns else 0,
+        customer_return_rows=customer_return_rows,
+        courier_return_rows=courier_return_rows,
         joined_rows=joined_return_rows,
         warnings=warnings,
         output_paths=summary_json_payload["output_paths"],
+        pagination_diagnostics=pagination_diagnostics,
+        join_diagnostics=join_diagnostics,
+        completeness_status=completeness_status,
+        safety_caps=safety_caps,
     )
     _write_json(run_summary_path, run_summary_payload)
 
@@ -814,6 +1123,10 @@ def run_monthly_sync_pipeline(
         **run_summary_payload,
         "status": "SUCCESS_WITH_WARNINGS" if warnings else "SUCCESS",
         "warnings": warnings,
+        "completeness_status": completeness_status,
+        "pagination_diagnostics": pagination_diagnostics,
+        "join_diagnostics": join_diagnostics,
+        "safety_caps": safety_caps,
     }
 
 

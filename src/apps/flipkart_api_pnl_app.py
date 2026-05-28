@@ -336,6 +336,32 @@ def _render_monthly_status_cards(run_summary: dict[str, Any] | None, summary_fra
     cols[6].metric("Critical / High risk FSNs", f"{critical_customer_count} / {high_courier_count}")
 
 
+def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None:
+    if not run_summary:
+        return
+
+    pagination = run_summary.get("pagination_diagnostics") or {}
+    joins = run_summary.get("join_diagnostics") or {}
+    completeness_status = _safe_text(run_summary.get("completeness_status")) or "PARTIAL_UNKNOWN"
+    caps_reached = any(
+        bool(pagination.get(key))
+        for key in ("order_cap_reached", "customer_return_cap_reached", "courier_return_cap_reached")
+    )
+    status_cols = st.columns(7)
+    status_cols[0].metric("Completeness", completeness_status)
+    status_cols[1].metric("Order pages fetched", str(_safe_int(pagination.get("order_pages_fetched"))))
+    status_cols[2].metric("Order rows fetched", str(_safe_int(pagination.get("order_rows_fetched"))))
+    status_cols[3].metric("Customer return pages", str(_safe_int(pagination.get("customer_return_pages_fetched"))))
+    status_cols[4].metric("Courier return pages", str(_safe_int(pagination.get("courier_return_pages_fetched"))))
+    status_cols[5].metric("Caps reached", _bool_text(caps_reached))
+    status_cols[6].metric("Join cap reached", _bool_text(joins.get("join_cap_reached")))
+
+    if completeness_status != "COMPLETE_WITHIN_CAPS":
+        st.warning(f"Monthly sync is partial: {completeness_status}.")
+    if any(_safe_text(warning).startswith("hasMore true but nextUrl missing") for warning in (run_summary.get("warnings") or [])):
+        st.warning("hasMore true but nextUrl missing; fetch may be incomplete.")
+
+
 def _render_monthly_drilldown(summary_frame: pd.DataFrame, orders_frame: pd.DataFrame, returns_frame: pd.DataFrame) -> None:
     if summary_frame.empty:
         st.info("No summary rows available for drilldown.")
@@ -466,6 +492,7 @@ def _render_monthly_control_tower() -> None:
         f"return rows: {_safe_int((run_summary or {}).get('return_rows'))} | "
         f"summary rows: {_safe_int((run_summary or {}).get('summary_rows'))}"
     )
+    _render_monthly_sync_diagnostics(run_summary)
     st.info("P&L status = disabled / Reports API blocked | COGS status = pending/manual | Google demand status = pending/API/cache later")
 
     _render_monthly_status_cards(run_summary, summary_frame)

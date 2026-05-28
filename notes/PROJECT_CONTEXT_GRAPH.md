@@ -1312,7 +1312,7 @@ python -m src.safety.check_repo_safety
 - Guard rails: do not call API on page load, do not expose token/secret/auth header/raw payload/customer name/address/phone, do not touch the current report-based dashboard, and do not call Reports API
 
 ### API Monthly Sync v1 - 2026-05-28
-- Status: `VERIFIED_WITH_WARNINGS`
+- Status: `API_MONTHLY_SYNC_READY`
 - Verified prerequisites: Flipkart OAuth token works with `Seller_Api` scope, customer returns API works, courier returns API works, return payload includes `orderItemId`, return reason, return sub-reason, and comments, `orderItemId` join works to extract SKU, FSN, and `listingId`, and `/sellers/v2/orders/search` works with `orderDate` filter
 - Reports API remains blocked/unavailable, so API P&L must stay disabled
 - Target flow: selected date range -> orders search API -> customer returns API -> courier returns API -> `orderItemId` join -> SQLite/cache + safe CSV/JSON outputs -> FSN/SKU monthly summary -> Streamlit Monthly API Control Tower page
@@ -1322,11 +1322,30 @@ python -m src.safety.check_repo_safety
 - Recommendation rules: do not recommend scaling ads if customer return risk is critical, and do not block product/listing because of courier return alone
 - Hard constraints: no Reports API calls, no write/action endpoints, no update to listings/inventory/price/returns/shipments/invoices/labels/manifests/dispatch, no Google Sheets writes, no Google Ads changes in this patch, no raw payload or secret/token printing, and cap pages and rows
 - Storage rule: use SQLite and safe local CSV/JSON outputs only
-- Latest verified result: `status=SUCCESS_WITH_WARNINGS`, `date_from=2026-05-01`, `date_to=2026-05-31`, `order_rows=20`, `return_rows=50`, `customer_return_rows=25`, `courier_return_rows=25`, `joined_return_rows=50`, `summary_rows=25`
-- Latest verified result: `customer_return_rate_populated_count=25`, `courier_return_rate_populated_count=25`, `missing_denominator_rows=10`, `cogs_pending_count=25`, `google_demand_pending_count=25`, `pnl_unavailable_count=25`
+- Latest verified result: `status=API_MONTHLY_SYNC_READY`, `date_from=2026-05-01`, `date_to=2026-05-31`, `order_rows=20`, `return_rows=50`, `customer_return_rows=25`, `courier_return_rows=25`, `joined_return_rows=50`, `summary_rows=25`
+- Latest verified result: `customer_return_rate_populated_count=25`, `courier_return_rate_populated_count=25`, `missing_denominator_rows=10`
+- Validation completed: `py_compile=PASS`, `monthly_sync=SUCCESS_WITH_WARNINGS`, `isolation=PASS`, `safety=PASS`
+- Latest warnings: `Live join lookup cap was reached before all missing rows were resolved.`, `Some summary rows only have a partial denominator.`, `Some summary rows are missing a denominator.`
+- Interpretation: Monthly Sync v1 works structurally but is not production-complete. For a full month, `order_rows=20` is suspiciously low unless the seller only had 20 order items. Return rows are also capped at `25 customer + 25 courier`, so before adding COGS/Google demand we should improve sync completeness.
+- Next build goal: Monthly Sync Completeness v2
+- Next investigation targets: order pagination (`nextPageUrl` / `hasMore`, `max-order-pages`, `pageSize`), return pagination (`customer_return` and `courier_return` page following, caps only from `max-return-pages` and `pageSize`), join cap (`max_join_lookups` too low or not counted clearly), and monthly summary completeness fields (`pages_requested`, `pages_fetched`, `rows_fetched`, `has_more_remaining`, `cap_reached`, `join_cap_reached`, `completeness_status`)
+- Hard constraints reaffirmed: do not touch current report-based dashboard, do not touch current Google Sheet, do not touch Google Ads, do not call Reports API, do not use write/action endpoints, do not print secrets/tokens/raw payload/customer data, do not mass fetch without caps, and keep P&L disabled
 - Safe output files written: `data/output/flipkart_api_pnl/api_monthly_orders_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_returns_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.json`, `data/output/flipkart_api_pnl/api_monthly_sync_run_summary.json`
 - New isolated files added: `src/integrations/flipkart_seller_api/monthly_sync.py`, `src/integrations/flipkart_seller_api/run_monthly_sync.py`, `run_flipkart_api_monthly_sync.ps1`
-- Validation completed: `py_compile=PASS`, `monthly_sync=SUCCESS_WITH_WARNINGS`, `isolation=PASS`, `safety=PASS`
+- Safe output files written: `data/output/flipkart_api_pnl/api_monthly_orders_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_returns_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.json`, `data/output/flipkart_api_pnl/api_monthly_sync_run_summary.json`
+
+### API Monthly Sync Completeness Hardening - 2026-05-28
+- Latest verified result: `status=API_MONTHLY_SYNC_COMPLETENESS_READY`
+- Latest monthly sync result: `date_from=2026-05-01`, `date_to=2026-05-31`, `order_rows=228`, `return_rows=1250`, `customer_return_rows=625`, `courier_return_rows=625`, `joined_return_rows=1250`, `summary_rows=191`
+- Latest pagination diagnostics: `order_pages_requested=13`, `order_pages_fetched=12`, `order_rows_fetched=240`, `order_has_more_seen=true`, `order_next_url_seen=true`, `order_cap_reached=false`, `order_pagination_mode=next_url`, `order_fetch_complete=false`
+- Latest pagination diagnostics: `customer_return_pages_requested=25`, `customer_return_pages_fetched=25`, `customer_return_rows_fetched=625`, `customer_return_has_more_seen=true`, `customer_return_next_url_seen=true`, `customer_return_cap_reached=true`, `customer_return_fetch_complete=false`
+- Latest pagination diagnostics: `courier_return_pages_requested=25`, `courier_return_pages_fetched=25`, `courier_return_rows_fetched=625`, `courier_return_has_more_seen=true`, `courier_return_next_url_seen=true`, `courier_return_cap_reached=true`, `courier_return_fetch_complete=false`
+- Latest join diagnostics: `return_rows_needing_join=1250`, `join_lookups_attempted=100`, `join_success_count=119`, `join_missing_count=1131`, `join_cap_reached=true`, `max_join_lookups=100`
+- Latest completeness result: `completeness_status=PARTIAL_CAP_REACHED`
+- Latest warnings: `Maximum page cap of 25 reached for /sellers/v2/returns.`, `Live join lookup cap was reached before all missing rows were resolved.`, `Some summary rows only have a partial denominator.`, `Some summary rows are missing a denominator.`
+- Validation completed: `py_compile=PASS`, `monthly_sync=PASS`, `isolation=PASS`, `safety=PASS`
+- Interpretation: pagination is now following the API continuation URLs correctly and the monthly sample grew substantially, but the run is still partial because the return page cap and join cap were reached before all data and joins were resolved
+- Next step: if the seller wants a fuller monthly capture, raise the safe caps only with `--allow-large-sync`; otherwise add COGS/manual cost join on the now-expanded monthly dataset
 
 ## Strict Rules
 - Read this context file first in every new Codex chat

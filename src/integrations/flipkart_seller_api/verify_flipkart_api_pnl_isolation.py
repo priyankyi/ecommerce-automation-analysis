@@ -48,6 +48,7 @@ def run_checks() -> dict[str, Any]:
     checks["token_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_token_diagnostic.ps1").exists()
     checks["no_write_action_functions_enabled"] = not _write_action_functions_found(integration_root)
     checks["no_real_client_secret_found"] = not _secret_values_found()
+    checks["monthly_sync_output_redacted"] = _monthly_sync_output_redacted()
     checks["safe_output_files_redacted"] = _safe_output_files_redacted()
     checks["monthly_sync_does_not_call_reports_api"] = _monthly_sync_does_not_call_reports_api()
     checks["dashboard_files_not_required_by_api_app"] = not _dashboard_files_required_by_api_app(app_text, integration_root)
@@ -114,6 +115,26 @@ def _safe_output_files_redacted() -> bool:
         output_dir / "api_monthly_sync_run_summary.json",
     ]
     for path in safe_files:
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore").lower()
+        if any(secret in text for secret in ("client_secret", "access_token", "authorization")):
+            return False
+    return True
+
+
+def _monthly_sync_output_redacted() -> bool:
+    output_dir = REPO_ROOT / "data/output/flipkart_api_pnl"
+    if not output_dir.exists():
+        return True
+    for filename in (
+        "api_monthly_orders_detail.csv",
+        "api_monthly_returns_detail.csv",
+        "api_monthly_fsn_sku_summary.csv",
+        "api_monthly_fsn_sku_summary.json",
+        "api_monthly_sync_run_summary.json",
+    ):
+        path = output_dir / filename
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8", errors="ignore").lower()
