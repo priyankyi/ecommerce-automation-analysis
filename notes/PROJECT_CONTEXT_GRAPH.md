@@ -1346,6 +1346,19 @@ python -m src.safety.check_repo_safety
 - Validation completed: `py_compile=PASS`, `monthly_sync=PASS`, `isolation=PASS`, `safety=PASS`
 - Interpretation: pagination is now following the API continuation URLs correctly and the monthly sample grew substantially, but the run is still partial because the return page cap and join cap were reached before all data and joins were resolved
 - Next step: if the seller wants a fuller monthly capture, raise the safe caps only with `--allow-large-sync`; otherwise add COGS/manual cost join on the now-expanded monthly dataset
+- Latest verified result after completion v2 patch: `status=API_MONTHLY_SYNC_COMPLETENESS_READY`, `normal_sync_status=SUCCESS_WITH_WARNINGS`, `normal_order_rows=229`, `normal_return_rows=1250`, `normal_summary_rows=192`, `normal_completeness_status=PARTIAL_RETURN_CAP_REACHED`
+- Latest verified result after completion v2 patch: `normal_order_pagination_stop_reason=UNAVAILABLE`, `normal_customer_return_pagination_stop_reason=CAP_REACHED`, `normal_courier_return_pagination_stop_reason=CAP_REACHED`, `normal_distinct_order_item_join_required=1137`, `normal_distinct_order_item_join_completed=100`, `normal_join_cache_rows=100`
+- Latest verified result after completion v2 patch: `large_sync_status=SUCCESS_WITH_WARNINGS`, `large_order_rows=248`, `large_return_rows=1250`, `large_summary_rows=347`, `large_completeness_status=PARTIAL_JOIN_CAP_REACHED`
+- Latest verified result after completion v2 patch: `large_order_pagination_stop_reason=UNAVAILABLE`, `large_customer_return_pagination_stop_reason=UNAVAILABLE`, `large_courier_return_pagination_stop_reason=UNAVAILABLE`, `large_distinct_order_item_join_required=1137`, `large_distinct_order_item_join_completed=600`, `large_join_cache_rows=600`, `large_cache_hit_count=100`, `large_live_join_lookups_attempted=500`, `large_live_join_success_count=500`
+- Validation completed after completion v2 patch: `py_compile=PASS`, `normal_sync=PASS`, `isolation=PASS`, `safety=PASS`, `large_sync=PASS_WITH_WARNINGS`
+- New isolated file added: `run_flipkart_api_monthly_sync_large.ps1`
+- Safe output files written after completion v2 patch: `data/output/flipkart_api_pnl/api_monthly_orders_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_returns_detail.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.csv`, `data/output/flipkart_api_pnl/api_monthly_fsn_sku_summary.json`, `data/output/flipkart_api_pnl/api_monthly_sync_run_summary.json`, `data/output/flipkart_api_pnl/api_order_item_join_cache.csv`
+
+### API Monthly Sync Completion v2 - Implemented - 2026-05-28
+- Current state: Monthly Sync Completion v2 is implemented with controlled large-sync mode, distinct `orderItemId` joining, a safe join cache, and clearer completeness status reporting
+- Business rule: keep COGS, Google demand, and ad decisions pending until monthly sync is sufficiently complete
+- Hard constraints reaffirmed: do not touch the current report-based Flipkart dashboard, do not touch the current Google Sheet, do not touch Google Ads, do not call Reports API, do not call write/action endpoints, do not print secrets/tokens/auth headers/raw payload/customer data, keep outputs as safe normalized CSV/JSON only, and keep API P&L disabled because Reports API is blocked
+- Next step: if the large sync improves coverage enough for the use case, add COGS/manual cost join next
 
 ## Strict Rules
 - Read this context file first in every new Codex chat

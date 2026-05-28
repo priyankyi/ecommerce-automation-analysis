@@ -21,6 +21,7 @@ MONTHLY_RETURNS_DETAIL_FILENAME = "api_monthly_returns_detail.csv"
 MONTHLY_SUMMARY_FILENAME = "api_monthly_fsn_sku_summary.csv"
 MONTHLY_SUMMARY_JSON_FILENAME = "api_monthly_fsn_sku_summary.json"
 MONTHLY_RUN_SUMMARY_JSON_FILENAME = "api_monthly_sync_run_summary.json"
+JOIN_CACHE_FILENAME = "api_order_item_join_cache.csv"
 
 ORDER_DETAIL_COLUMNS = [
     "order_item_id",
@@ -63,6 +64,21 @@ RETURN_DETAIL_COLUMNS = [
     "courier_return",
     "join_status",
     "fetched_at",
+]
+
+JOIN_CACHE_COLUMNS = [
+    "order_item_id",
+    "order_id",
+    "shipment_id",
+    "sku",
+    "fsn",
+    "listing_id",
+    "product_title",
+    "order_status",
+    "shipment_status",
+    "courier_return",
+    "fetched_at",
+    "join_status",
 ]
 
 SUMMARY_COLUMNS = [
@@ -277,6 +293,75 @@ def _write_json(path: Path, payload: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return path
+
+
+def _join_cache_path() -> Path:
+    return load_config().output_dir / JOIN_CACHE_FILENAME
+
+
+def _read_join_cache_frame() -> pd.DataFrame:
+    return _read_csv_frame(_join_cache_path(), JOIN_CACHE_COLUMNS)
+
+
+def _join_cache_lookup_map(cache_frame: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    if cache_frame.empty or "order_item_id" not in cache_frame.columns:
+        return {}
+    lookup: dict[str, dict[str, Any]] = {}
+    for _, row in cache_frame.iterrows():
+        order_item_id = _safe_text(row.get("order_item_id"))
+        if not order_item_id:
+            continue
+        lookup[order_item_id] = {column: row.get(column) for column in JOIN_CACHE_COLUMNS}
+    return lookup
+
+
+def _normalize_join_cache_row(order_item_id: str, fields: dict[str, Any], join_status: str) -> dict[str, Any]:
+    return {
+        "order_item_id": _safe_text(order_item_id),
+        "order_id": _safe_text(fields.get("order_id")),
+        "shipment_id": _safe_text(fields.get("shipment_id")),
+        "sku": _safe_text(fields.get("sku")),
+        "fsn": _safe_text(fields.get("fsn")),
+        "listing_id": _safe_text(fields.get("listing_id")),
+        "product_title": _safe_text(fields.get("product_title")),
+        "order_status": _safe_text(fields.get("order_status")),
+        "shipment_status": _safe_text(fields.get("shipment_status")),
+        "courier_return": _safe_text(fields.get("courier_return")),
+        "fetched_at": utc_now(),
+        "join_status": join_status,
+    }
+
+
+def _dedupe_join_cache_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    deduped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        order_item_id = _safe_text(row.get("order_item_id"))
+        if not order_item_id:
+            continue
+        deduped[order_item_id] = row
+    return list(deduped.values())
+
+
+def _write_join_cache_rows(rows: list[dict[str, Any]]) -> Path:
+    path = _join_cache_path()
+    _write_csv(_dedupe_join_cache_rows(rows), path, JOIN_CACHE_COLUMNS)
+    return path
+
+
+def _pagination_stop_reason(diagnostics: dict[str, Any], warnings: list[str]) -> str:
+    if _safe_bool(diagnostics.get("cap_reached")):
+        return "CAP_REACHED"
+    if _safe_bool(diagnostics.get("fetch_complete")):
+        return "COMPLETE"
+    if _safe_bool(diagnostics.get("has_more_seen")) and not _safe_bool(diagnostics.get("next_url_seen")):
+        return "NEXT_URL_MISSING"
+    if any("unavailable for read-only monthly sync" in _safe_text(warning).lower() for warning in warnings):
+        return "UNAVAILABLE"
+    if _safe_bool(diagnostics.get("has_more_seen")) or _safe_bool(diagnostics.get("next_url_seen")):
+        return "UNRESOLVED_CONTINUATION"
+    if _safe_int(diagnostics.get("rows_fetched")) == 0:
+        return "NO_ROWS"
+    return "COMPLETE"
 
 
 def _safe_page_size(page_size: int, ceiling: int) -> int:
@@ -577,6 +662,15 @@ def join_returns_to_orders(
     max_join_lookups: int = 10,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     diagnostics = {
+        "distinct_return_order_item_ids": 0,
+        "order_item_ids_already_in_orders": 0,
+        "order_item_ids_from_cache": 0,
+        "distinct_order_item_join_required": 0,
+        "distinct_order_item_join_completed": 0,
+        "join_cache_hit_count": 0,
+        "live_join_lookups_attempted": 0,
+        "live_join_success_count": 0,
+        "live_join_missing_count": 0,
         "return_rows_needing_join": 0,
         "join_lookups_attempted": 0,
         "join_success_count": 0,
@@ -588,17 +682,88 @@ def join_returns_to_orders(
         return pd.DataFrame(columns=RETURN_DETAIL_COLUMNS), diagnostics
 
     order_lookup = _order_lookup_map(orders_df)
+    cache_frame = _read_join_cache_frame()
+    cache_lookup = _join_cache_lookup_map(cache_frame)
     joined_rows: list[dict[str, Any]] = []
-    live_lookup_cache: dict[str, dict[str, Any]] = {}
     live_lookup_cap = diagnostics["max_join_lookups"]
-    lookup_targets_seen: set[str] = set()
+    distinct_return_order_item_ids: list[str] = []
+    seen_return_ids: set[str] = set()
+    for _, row in returns_df.iterrows():
+        order_item_id = _safe_text(row.get("order_item_id"))
+        if order_item_id and order_item_id not in seen_return_ids:
+            seen_return_ids.add(order_item_id)
+            distinct_return_order_item_ids.append(order_item_id)
+
+    order_item_ids_already_in_orders = [order_item_id for order_item_id in distinct_return_order_item_ids if order_item_id in order_lookup]
+    order_item_ids_from_cache = [order_item_id for order_item_id in distinct_return_order_item_ids if order_item_id not in order_lookup and order_item_id in cache_lookup]
+    cache_resolved_ids = [
+        order_item_id
+        for order_item_id in order_item_ids_from_cache
+        if any(
+            _safe_text(cache_lookup[order_item_id].get(column))
+            for column in ("order_id", "shipment_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return")
+        )
+    ]
+    all_live_lookup_candidates = [
+        order_item_id
+        for order_item_id in distinct_return_order_item_ids
+        if order_item_id not in order_lookup and order_item_id not in cache_lookup
+    ]
+    live_lookup_targets = all_live_lookup_candidates[:live_lookup_cap] if live_lookup_cap > 0 else []
+    live_lookup_target_set = set(live_lookup_targets)
+    live_lookup_results: dict[str, dict[str, Any]] = {}
+    cache_rows_to_write: list[dict[str, Any]] = []
+
+    for order_item_id in live_lookup_targets:
+        diagnostics["live_join_lookups_attempted"] += 1
+        diagnostics["join_lookups_attempted"] = diagnostics["live_join_lookups_attempted"]
+        live_result = lookup_order_item(order_item_id)
+        fields = live_result.get("fields") or {}
+        normalized_fields = {
+            "order_id": _safe_text(fields.get("order_id")),
+            "shipment_id": _safe_text(fields.get("shipment_id")),
+            "sku": _safe_text(fields.get("sku")),
+            "fsn": _safe_text(fields.get("fsn")),
+            "listing_id": _safe_text(fields.get("listing_id")),
+            "product_title": _safe_text(fields.get("product_title")),
+            "order_status": _safe_text(fields.get("order_status")),
+            "shipment_status": _safe_text(fields.get("shipment_status")),
+            "courier_return": _safe_text(fields.get("courier_return")),
+        }
+        join_status = "LIVE_LOOKUP_HIT" if any(normalized_fields.values()) else "LIVE_LOOKUP_EMPTY"
+        live_lookup_results[order_item_id] = {
+            **normalized_fields,
+            "join_status": join_status,
+        }
+        cache_rows_to_write.append(_normalize_join_cache_row(order_item_id, normalized_fields, join_status))
+        if join_status == "LIVE_LOOKUP_HIT":
+            diagnostics["live_join_success_count"] += 1
+        else:
+            diagnostics["live_join_missing_count"] += 1
+
+    diagnostics["join_cap_reached"] = len(all_live_lookup_candidates) > len(live_lookup_targets)
+
+    required_join_ids = [order_item_id for order_item_id in distinct_return_order_item_ids if order_item_id not in order_lookup]
+    diagnostics["distinct_return_order_item_ids"] = len(distinct_return_order_item_ids)
+    diagnostics["order_item_ids_already_in_orders"] = len(order_item_ids_already_in_orders)
+    diagnostics["order_item_ids_from_cache"] = len(order_item_ids_from_cache)
+    diagnostics["distinct_order_item_join_required"] = len(required_join_ids)
+    diagnostics["join_cache_hit_count"] = len(order_item_ids_from_cache)
+    diagnostics["distinct_order_item_join_completed"] = len(cache_resolved_ids) + diagnostics["live_join_success_count"]
+    diagnostics["join_success_count"] = diagnostics["distinct_order_item_join_completed"]
+    diagnostics["join_missing_count"] = max(0, diagnostics["distinct_order_item_join_required"] - diagnostics["distinct_order_item_join_completed"])
+    diagnostics["live_join_missing_count"] = diagnostics["join_missing_count"]
+
+    cache_rows_to_write = cache_frame.to_dict("records") + cache_rows_to_write
+    if cache_rows_to_write:
+        _write_join_cache_rows(cache_rows_to_write)
 
     for _, row in returns_df.iterrows():
         merged = row.to_dict()
         order_item_id = _safe_text(merged.get("order_item_id"))
         missing_order_fields = any(
             not _safe_text(merged.get(column))
-            for column in ("order_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return")
+            for column in ("order_id", "shipment_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return")
         )
         if order_item_id and missing_order_fields:
             diagnostics["return_rows_needing_join"] += 1
@@ -607,54 +772,33 @@ def join_returns_to_orders(
         order_row = order_lookup.get(order_item_id) if order_item_id else None
 
         if order_row:
-            for column in ("order_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return"):
+            for column in ("order_id", "shipment_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return"):
                 if not _safe_text(merged.get(column)):
                     merged[column] = order_row.get(column, "")
             join_status = "ORDER_JOINED"
-        elif order_item_id:
-            if order_item_id in live_lookup_cache:
-                live_row = live_lookup_cache[order_item_id]
-                join_status = live_row.get("join_status", "LIVE_LOOKUP_HIT")
-            elif len(lookup_targets_seen) < live_lookup_cap:
-                lookup_targets_seen.add(order_item_id)
-                diagnostics["join_lookups_attempted"] += 1
-                live_result = lookup_order_item(order_item_id)
-                fields = live_result.get("fields") or {}
-                live_row = {
-                    "order_id": _safe_text(fields.get("order_id")),
-                    "sku": _safe_text(fields.get("sku")),
-                    "fsn": _safe_text(fields.get("fsn")),
-                    "listing_id": _safe_text(fields.get("listing_id")),
-                    "product_title": _safe_text(fields.get("product_title")),
-                    "order_status": _safe_text(fields.get("order_status")),
-                    "shipment_status": _safe_text(fields.get("shipment_status")),
-                    "courier_return": _safe_text(fields.get("courier_return")),
-                    "join_status": "LIVE_LOOKUP_HIT" if _safe_text(fields.get("sku")) or _safe_text(fields.get("fsn")) else "LIVE_LOOKUP_EMPTY",
-                }
-                live_lookup_cache[order_item_id] = live_row
-                join_status = live_row["join_status"]
-            else:
-                diagnostics["join_cap_reached"] = True
-                live_row = {}
-                join_status = "LIVE_LOOKUP_LIMIT_REACHED"
-
-            for column in ("order_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return"):
+        elif order_item_id in cache_lookup:
+            cache_row = cache_lookup[order_item_id]
+            for column in ("order_id", "shipment_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return"):
+                if not _safe_text(merged.get(column)) and _safe_text(cache_row.get(column)):
+                    merged[column] = cache_row.get(column, "")
+            join_status = "CACHE_HIT" if any(_safe_text(cache_row.get(column)) for column in ("order_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return")) else "CACHE_EMPTY"
+        elif order_item_id in live_lookup_results:
+            live_row = live_lookup_results[order_item_id]
+            for column in ("order_id", "shipment_id", "sku", "fsn", "listing_id", "product_title", "order_status", "shipment_status", "courier_return"):
                 if not _safe_text(merged.get(column)) and _safe_text(live_row.get(column)):
                     merged[column] = live_row.get(column, "")
+            join_status = live_row.get("join_status", "LIVE_LOOKUP_EMPTY")
+        elif order_item_id:
+            join_status = "LIVE_LOOKUP_LIMIT_REACHED" if order_item_id in all_live_lookup_candidates and order_item_id not in live_lookup_target_set else "MISSING_ORDER_ITEM_ID"
         else:
             join_status = "MISSING_ORDER_ITEM_ID"
 
         merged["join_status"] = join_status
-        if join_status in {"ORDER_JOINED", "LIVE_LOOKUP_HIT"}:
-            diagnostics["join_success_count"] += 1
-        else:
-            diagnostics["join_missing_count"] += 1
         for column in RETURN_DETAIL_COLUMNS:
             if column not in merged:
                 merged[column] = ""
         joined_rows.append({column: merged.get(column, "") for column in RETURN_DETAIL_COLUMNS})
 
-    diagnostics["join_cap_reached"] = diagnostics["join_cap_reached"] or (live_lookup_cap > 0 and diagnostics["join_lookups_attempted"] >= live_lookup_cap and diagnostics["join_missing_count"] > 0)
     return pd.DataFrame(joined_rows, columns=RETURN_DETAIL_COLUMNS), diagnostics
 
 
@@ -872,21 +1016,36 @@ def _read_csv_frame(path: Path, columns: list[str]) -> pd.DataFrame:
 
 
 def _compute_completeness_status(pagination_diagnostics: dict[str, Any], join_diagnostics: dict[str, Any], warnings: list[str]) -> str:
-    if any(_safe_bool(pagination_diagnostics.get(key)) for key in ("order_cap_reached", "customer_return_cap_reached", "courier_return_cap_reached")):
-        return "PARTIAL_CAP_REACHED"
+    return_cap_reached = any(_safe_bool(pagination_diagnostics.get(key)) for key in ("customer_return_cap_reached", "courier_return_cap_reached"))
+    if return_cap_reached:
+        return "PARTIAL_RETURN_CAP_REACHED"
     if _safe_bool(join_diagnostics.get("join_cap_reached")):
         return "PARTIAL_JOIN_CAP_REACHED"
-    if any("hasMore true but nextUrl missing" in warning for warning in warnings):
-        return "PARTIAL_NEXT_URL_MISSING"
 
-    required_fetch_keys = (
-        "order_fetch_complete",
-        "customer_return_fetch_complete",
-        "courier_return_fetch_complete",
+    order_unclear = (
+        _safe_bool(pagination_diagnostics.get("order_has_more_seen"))
+        and not _safe_bool(pagination_diagnostics.get("order_fetch_complete"))
+        and not _safe_bool(pagination_diagnostics.get("order_cap_reached"))
     )
+    if order_unclear:
+        return "PARTIAL_ORDER_PAGINATION_UNCLEAR"
+
+    if any("unresolved" in _safe_text(warning).lower() or "missing" in _safe_text(warning).lower() for warning in warnings):
+        if not (
+            _safe_bool(pagination_diagnostics.get("order_fetch_complete"))
+            and _safe_bool(pagination_diagnostics.get("customer_return_fetch_complete"))
+            and _safe_bool(pagination_diagnostics.get("courier_return_fetch_complete"))
+        ):
+            return "PARTIAL_UNKNOWN"
+
+    required_fetch_keys = ("order_fetch_complete", "customer_return_fetch_complete", "courier_return_fetch_complete")
     if not all(_safe_bool(pagination_diagnostics.get(key)) for key in required_fetch_keys):
         return "PARTIAL_UNKNOWN"
     return "COMPLETE_WITHIN_CAPS"
+
+
+def _return_cap_reached_any(pagination_diagnostics: dict[str, Any]) -> bool:
+    return any(_safe_bool(pagination_diagnostics.get(key)) for key in ("customer_return_cap_reached", "courier_return_cap_reached"))
 
 
 def _summary_json_from_frame(
@@ -936,6 +1095,13 @@ def _summary_json_from_frame(
         "output_paths": output_paths,
         "pagination_diagnostics": pagination_diagnostics,
         "join_diagnostics": join_diagnostics,
+        "order_pagination_stop_reason": _safe_text(pagination_diagnostics.get("order_pagination_stop_reason")),
+        "customer_return_pagination_stop_reason": _safe_text(pagination_diagnostics.get("customer_return_pagination_stop_reason")),
+        "courier_return_pagination_stop_reason": _safe_text(pagination_diagnostics.get("courier_return_pagination_stop_reason")),
+        "return_cap_reached_any": _return_cap_reached_any(pagination_diagnostics),
+        "join_cap_reached": _safe_bool(join_diagnostics.get("join_cap_reached")),
+        "distinct_order_item_join_required": _safe_int(join_diagnostics.get("distinct_order_item_join_required")),
+        "distinct_order_item_join_completed": _safe_int(join_diagnostics.get("distinct_order_item_join_completed")),
         "completeness_status": completeness_status,
         "safety_caps": safety_caps,
         "calculated_at": utc_now(),
@@ -974,6 +1140,13 @@ def run_monthly_sync_pipeline(
             "output_paths": {},
             "pagination_diagnostics": {},
             "join_diagnostics": {},
+            "join_cache": {},
+            "order_pagination_stop_reason": "",
+            "customer_return_pagination_stop_reason": "",
+            "courier_return_pagination_stop_reason": "",
+            "return_cap_reached_any": False,
+            "distinct_order_item_join_required": 0,
+            "distinct_order_item_join_completed": 0,
             "completeness_status": "PARTIAL_UNKNOWN",
             "safety_caps": {
                 "max_order_pages": max_order_pages,
@@ -1007,6 +1180,7 @@ def run_monthly_sync_pipeline(
 
     joined_returns_df, join_diagnostics = join_returns_to_orders(orders_df, returns_df, max_join_lookups=max_join_lookups)
     summary_df = build_monthly_fsn_sku_summary(orders_df, joined_returns_df, date_from, date_to)
+    join_cache_frame = _read_join_cache_frame()
 
     orders_path = config.output_dir / MONTHLY_ORDERS_DETAIL_FILENAME
     returns_path = config.output_dir / MONTHLY_RETURNS_DETAIL_FILENAME
@@ -1063,9 +1237,25 @@ def run_monthly_sync_pipeline(
         "courier_return_cap_reached": bool(courier_diag.get("cap_reached", False)),
         "courier_return_fetch_complete": bool(courier_diag.get("fetch_complete", False)),
         "courier_return_pagination_mode": courier_diag.get("pagination_mode", "single_page"),
+        "order_pagination_stop_reason": _pagination_stop_reason(order_diag, order_warnings),
+        "customer_return_pagination_stop_reason": _pagination_stop_reason(customer_diag, customer_warnings),
+        "courier_return_pagination_stop_reason": _pagination_stop_reason(courier_diag, courier_warnings),
+        "return_cap_reached_any": _return_cap_reached_any({
+            "customer_return_cap_reached": customer_diag.get("cap_reached", False),
+            "courier_return_cap_reached": courier_diag.get("cap_reached", False),
+        }),
     }
     join_diagnostics = {
         "return_rows_needing_join": join_diagnostics.get("return_rows_needing_join", 0),
+        "distinct_return_order_item_ids": join_diagnostics.get("distinct_return_order_item_ids", 0),
+        "order_item_ids_already_in_orders": join_diagnostics.get("order_item_ids_already_in_orders", 0),
+        "order_item_ids_from_cache": join_diagnostics.get("order_item_ids_from_cache", 0),
+        "distinct_order_item_join_required": join_diagnostics.get("distinct_order_item_join_required", 0),
+        "distinct_order_item_join_completed": join_diagnostics.get("distinct_order_item_join_completed", 0),
+        "join_cache_hit_count": join_diagnostics.get("join_cache_hit_count", 0),
+        "live_join_lookups_attempted": join_diagnostics.get("live_join_lookups_attempted", 0),
+        "live_join_success_count": join_diagnostics.get("live_join_success_count", 0),
+        "live_join_missing_count": join_diagnostics.get("live_join_missing_count", 0),
         "join_lookups_attempted": join_diagnostics.get("join_lookups_attempted", 0),
         "join_success_count": join_diagnostics.get("join_success_count", 0),
         "join_missing_count": join_diagnostics.get("join_missing_count", 0),
@@ -1079,6 +1269,12 @@ def run_monthly_sync_pipeline(
         "page_size": page_size,
         "max_join_lookups": max_join_lookups,
         "allow_large_sync": allow_large_sync,
+    }
+    join_cache_payload = {
+        "cache_rows": int(len(join_cache_frame.index)),
+        "cache_hit_count": _safe_int(join_diagnostics.get("join_cache_hit_count")),
+        "live_join_lookups_attempted": _safe_int(join_diagnostics.get("live_join_lookups_attempted")),
+        "live_join_success_count": _safe_int(join_diagnostics.get("live_join_success_count")),
     }
 
     summary_json_payload = {
@@ -1096,6 +1292,7 @@ def run_monthly_sync_pipeline(
         },
         "pagination_diagnostics": pagination_diagnostics,
         "join_diagnostics": join_diagnostics,
+        "join_cache": join_cache_payload,
         "completeness_status": completeness_status,
         "safety_caps": safety_caps,
     }
@@ -1117,6 +1314,7 @@ def run_monthly_sync_pipeline(
         completeness_status=completeness_status,
         safety_caps=safety_caps,
     )
+    run_summary_payload["join_cache"] = join_cache_payload
     _write_json(run_summary_path, run_summary_payload)
 
     return {
@@ -1126,6 +1324,7 @@ def run_monthly_sync_pipeline(
         "completeness_status": completeness_status,
         "pagination_diagnostics": pagination_diagnostics,
         "join_diagnostics": join_diagnostics,
+        "join_cache": join_cache_payload,
         "safety_caps": safety_caps,
     }
 

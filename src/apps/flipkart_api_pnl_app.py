@@ -158,7 +158,11 @@ def _show_return_intelligence_help() -> None:
 
 def _show_monthly_sync_help() -> None:
     st.info("Run the monthly API sync first.")
-    st.code(".\\run_flipkart_api_monthly_sync.ps1", language="powershell")
+    st.code(
+        ".\\run_flipkart_api_monthly_sync.ps1\n"
+        ".\\run_flipkart_api_monthly_sync_large.ps1",
+        language="powershell",
+    )
 
 
 def _contains_text(frame: pd.DataFrame, column: str, text: str) -> pd.Series:
@@ -342,12 +346,13 @@ def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None
 
     pagination = run_summary.get("pagination_diagnostics") or {}
     joins = run_summary.get("join_diagnostics") or {}
+    join_cache = run_summary.get("join_cache") or {}
     completeness_status = _safe_text(run_summary.get("completeness_status")) or "PARTIAL_UNKNOWN"
     caps_reached = any(
         bool(pagination.get(key))
         for key in ("order_cap_reached", "customer_return_cap_reached", "courier_return_cap_reached")
     )
-    status_cols = st.columns(7)
+    status_cols = st.columns(10)
     status_cols[0].metric("Completeness", completeness_status)
     status_cols[1].metric("Order pages fetched", str(_safe_int(pagination.get("order_pages_fetched"))))
     status_cols[2].metric("Order rows fetched", str(_safe_int(pagination.get("order_rows_fetched"))))
@@ -355,11 +360,28 @@ def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None
     status_cols[4].metric("Courier return pages", str(_safe_int(pagination.get("courier_return_pages_fetched"))))
     status_cols[5].metric("Caps reached", _bool_text(caps_reached))
     status_cols[6].metric("Join cap reached", _bool_text(joins.get("join_cap_reached")))
+    status_cols[7].metric("Join cache hits", str(_safe_int(join_cache.get("cache_hit_count"))))
+    status_cols[8].metric("Join required", str(_safe_int(joins.get("distinct_order_item_join_required"))))
+    status_cols[9].metric("Join completed", str(_safe_int(joins.get("distinct_order_item_join_completed"))))
 
     if completeness_status != "COMPLETE_WITHIN_CAPS":
         st.warning(f"Monthly sync is partial: {completeness_status}.")
-    if any(_safe_text(warning).startswith("hasMore true but nextUrl missing") for warning in (run_summary.get("warnings") or [])):
-        st.warning("hasMore true but nextUrl missing; fetch may be incomplete.")
+    if _safe_text(run_summary.get("order_pagination_stop_reason")) == "NEXT_URL_MISSING":
+        st.warning("Order pagination stopped because nextUrl was missing while hasMore was seen.")
+    if _safe_text(run_summary.get("customer_return_pagination_stop_reason")) == "NEXT_URL_MISSING":
+        st.warning("Customer return pagination stopped because nextUrl was missing while hasMore was seen.")
+    if _safe_text(run_summary.get("courier_return_pagination_stop_reason")) == "NEXT_URL_MISSING":
+        st.warning("Courier return pagination stopped because nextUrl was missing while hasMore was seen.")
+    if _safe_bool(run_summary.get("return_cap_reached_any")):
+        st.warning("Return page cap was reached for at least one return source.")
+    if _safe_bool(joins.get("join_cap_reached")):
+        st.warning("Join cap was reached before all distinct order_item_id values were resolved.")
+    st.caption(
+        f"Live join lookups attempted: {_safe_int(join_cache.get('live_join_lookups_attempted'))} | "
+        f"Join cache hits: {_safe_int(join_cache.get('cache_hit_count'))} | "
+        f"Distinct join required: {_safe_int(joins.get('distinct_order_item_join_required'))} | "
+        f"Distinct join completed: {_safe_int(joins.get('distinct_order_item_join_completed'))}"
+    )
 
 
 def _render_monthly_drilldown(summary_frame: pd.DataFrame, orders_frame: pd.DataFrame, returns_frame: pd.DataFrame) -> None:
@@ -492,8 +514,16 @@ def _render_monthly_control_tower() -> None:
         f"return rows: {_safe_int((run_summary or {}).get('return_rows'))} | "
         f"summary rows: {_safe_int((run_summary or {}).get('summary_rows'))}"
     )
+    st.caption(
+        f"order stop: {_safe_text((run_summary or {}).get('order_pagination_stop_reason'))} | "
+        f"customer stop: {_safe_text((run_summary or {}).get('customer_return_pagination_stop_reason'))} | "
+        f"courier stop: {_safe_text((run_summary or {}).get('courier_return_pagination_stop_reason'))} | "
+        f"join cache hits: {_safe_int((run_summary or {}).get('join_cache', {}).get('cache_hit_count'))} | "
+        f"live join lookups: {_safe_int((run_summary or {}).get('join_cache', {}).get('live_join_lookups_attempted'))}"
+    )
     _render_monthly_sync_diagnostics(run_summary)
     st.info("P&L status = disabled / Reports API blocked | COGS status = pending/manual | Google demand status = pending/API/cache later")
+    st.code(".\\run_flipkart_api_monthly_sync_large.ps1", language="powershell")
 
     _render_monthly_status_cards(run_summary, summary_frame)
 

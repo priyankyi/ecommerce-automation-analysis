@@ -40,6 +40,7 @@ def run_checks() -> dict[str, Any]:
     checks["monthly_sync_module_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/monthly_sync.py").exists()
     checks["monthly_sync_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/run_monthly_sync.py").exists()
     checks["monthly_sync_helper_exists"] = (REPO_ROOT / "run_flipkart_api_monthly_sync.ps1").exists()
+    checks["monthly_sync_large_helper_exists"] = (REPO_ROOT / "run_flipkart_api_monthly_sync_large.ps1").exists()
     checks["order_denominator_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator.ps1").exists()
     checks["order_denominator_wider_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_wider.ps1").exists()
     checks["order_denominator_sku_targeted_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_sku_targeted.ps1").exists()
@@ -48,6 +49,7 @@ def run_checks() -> dict[str, Any]:
     checks["token_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_token_diagnostic.ps1").exists()
     checks["no_write_action_functions_enabled"] = not _write_action_functions_found(integration_root)
     checks["no_real_client_secret_found"] = not _secret_values_found()
+    checks["join_cache_redacted"] = _join_cache_redacted()
     checks["monthly_sync_output_redacted"] = _monthly_sync_output_redacted()
     checks["safe_output_files_redacted"] = _safe_output_files_redacted()
     checks["monthly_sync_does_not_call_reports_api"] = _monthly_sync_does_not_call_reports_api()
@@ -113,6 +115,7 @@ def _safe_output_files_redacted() -> bool:
         output_dir / "api_monthly_fsn_sku_summary.csv",
         output_dir / "api_monthly_fsn_sku_summary.json",
         output_dir / "api_monthly_sync_run_summary.json",
+        output_dir / "api_order_item_join_cache.csv",
     ]
     for path in safe_files:
         if not path.exists():
@@ -133,6 +136,7 @@ def _monthly_sync_output_redacted() -> bool:
         "api_monthly_fsn_sku_summary.csv",
         "api_monthly_fsn_sku_summary.json",
         "api_monthly_sync_run_summary.json",
+        "api_order_item_join_cache.csv",
     ):
         path = output_dir / filename
         if not path.exists():
@@ -141,6 +145,14 @@ def _monthly_sync_output_redacted() -> bool:
         if any(secret in text for secret in ("client_secret", "access_token", "authorization")):
             return False
     return True
+
+
+def _join_cache_redacted() -> bool:
+    path = REPO_ROOT / "data/output/flipkart_api_pnl/api_order_item_join_cache.csv"
+    if not path.exists():
+        return True
+    text = path.read_text(encoding="utf-8", errors="ignore").lower()
+    return not any(secret in text for secret in ("client_secret", "access_token", "authorization"))
 
 
 def _dashboard_files_required_by_api_app(app_text: str, integration_root: Path) -> bool:
