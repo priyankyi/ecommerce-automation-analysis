@@ -41,6 +41,10 @@ def run_checks() -> dict[str, Any]:
     checks["monthly_sync_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/run_monthly_sync.py").exists()
     checks["monthly_sync_helper_exists"] = (REPO_ROOT / "run_flipkart_api_monthly_sync.ps1").exists()
     checks["monthly_sync_large_helper_exists"] = (REPO_ROOT / "run_flipkart_api_monthly_sync_large.ps1").exists()
+    checks["cogs_join_module_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/cogs_join.py").exists()
+    checks["cogs_join_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/join_cogs.py").exists()
+    checks["cogs_join_helper_exists"] = (REPO_ROOT / "run_flipkart_api_cogs_join.ps1").exists()
+    checks["cogs_template_exists"] = (REPO_ROOT / "data/templates/flipkart_api_cogs_template.csv").exists()
     checks["order_denominator_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator.ps1").exists()
     checks["order_denominator_wider_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_wider.ps1").exists()
     checks["order_denominator_sku_targeted_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_sku_targeted.ps1").exists()
@@ -57,6 +61,8 @@ def run_checks() -> dict[str, Any]:
     checks["streamlit_app_imports_isolated"] = _streamlit_app_imports_isolated(app_text)
     checks["order_item_lookup_is_read_only"] = _order_item_lookup_is_read_only(app_text)
     checks["monthly_sync_is_read_only"] = _monthly_sync_is_read_only()
+    checks["cogs_join_is_read_only"] = _cogs_join_is_read_only()
+    checks["cogs_join_does_not_call_reports_api"] = _cogs_join_does_not_call_reports_api()
 
     failed = [name for name, value in checks.items() if value is False]
     status = "FAIL" if failed else "PASS"
@@ -120,6 +126,8 @@ def _safe_output_files_redacted() -> bool:
         output_dir / "api_monthly_fsn_sku_summary.csv",
         output_dir / "api_monthly_fsn_sku_summary.json",
         output_dir / "api_monthly_sync_run_summary.json",
+        output_dir / "api_monthly_fsn_sku_summary_with_cogs.csv",
+        output_dir / "api_cogs_join_summary.json",
         output_dir / "api_order_item_join_cache.csv",
     ]
     for path in safe_files:
@@ -236,6 +244,22 @@ def _monthly_sync_is_read_only() -> bool:
         return False
     forbidden_markers = ("/dispatch", "/manifest", "/cancel", "update_inventory", "update_price", "return_action")
     return not any(marker in monthly_sync_text for marker in forbidden_markers)
+
+
+def _cogs_join_does_not_call_reports_api() -> bool:
+    cogs_join_text = _read_text(REPO_ROOT / "src/integrations/flipkart_seller_api/cogs_join.py").lower()
+    if not cogs_join_text:
+        return False
+    forbidden_markers = ("/sellers/v2/reports", "/reports/", "fetch_report", "profit_loss_report", "settlement_report", "trigger_report", "download_report")
+    return not any(marker in cogs_join_text for marker in forbidden_markers)
+
+
+def _cogs_join_is_read_only() -> bool:
+    cogs_join_text = _read_text(REPO_ROOT / "src/integrations/flipkart_seller_api/cogs_join.py").lower()
+    if not cogs_join_text:
+        return False
+    forbidden_markers = ("/dispatch", "/manifest", "/cancel", "update_inventory", "update_price", "return_action")
+    return not any(marker in cogs_join_text for marker in forbidden_markers)
 
 
 def _write_action_functions_found(integration_root: Path) -> bool:

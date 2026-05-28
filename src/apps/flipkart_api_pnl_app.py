@@ -10,6 +10,10 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from src.integrations.flipkart_seller_api.cogs_join import (
+    COGS_JOIN_SUMMARY_FILENAME,
+    MONTHLY_SUMMARY_WITH_COGS_FILENAME,
+)
 from src.integrations.flipkart_seller_api.config import load_config
 from src.integrations.flipkart_seller_api.monthly_sync import (
     MONTHLY_ORDERS_DETAIL_FILENAME,
@@ -46,6 +50,8 @@ OVERLAP_JSON_FILENAME = "api_return_rate_overlap_diagnostic.json"
 MISSING_DENOMINATOR_FILENAME = "api_return_rate_missing_denominator.csv"
 SKU_TARGETED_DIAGNOSTIC_JSON_FILENAME = "api_sku_targeted_denominator_diagnostic.json"
 SKU_TARGETED_DIAGNOSTIC_CSV_FILENAME = "api_sku_targeted_denominator_diagnostic.csv"
+MONTHLY_SUMMARY_WITH_COGS_FILENAME_ALIAS = MONTHLY_SUMMARY_WITH_COGS_FILENAME
+COGS_JOIN_SUMMARY_JSON_FILENAME = COGS_JOIN_SUMMARY_FILENAME
 
 
 def password_gate() -> bool:
@@ -149,6 +155,14 @@ def _load_monthly_required_outputs() -> dict[str, bool]:
         SALES_COHORT_SUMMARY_FILENAME,
         MONTHLY_SUMMARY_FILENAME,
         MONTHLY_RUN_SUMMARY_JSON_FILENAME,
+    ]
+    return {filename: (_output_dir() / filename).exists() for filename in required_files}
+
+
+def _load_cogs_join_outputs() -> dict[str, bool]:
+    required_files = [
+        MONTHLY_SUMMARY_WITH_COGS_FILENAME_ALIAS,
+        COGS_JOIN_SUMMARY_JSON_FILENAME,
     ]
     return {filename: (_output_dir() / filename).exists() for filename in required_files}
 
@@ -357,6 +371,28 @@ def _render_monthly_status_cards(run_summary: dict[str, Any] | None, summary_fra
     denominator_distribution = denominator_metrics.get("denominator_status_distribution") or (run_summary or {}).get("denominator_status_distribution") or {}
     if denominator_distribution:
         st.caption(f"Denominator status distribution: {json.dumps(denominator_distribution, sort_keys=True)}")
+
+
+def _render_cogs_status_cards(cogs_summary: dict[str, Any] | None, summary_frame: pd.DataFrame) -> None:
+    cogs_ready_count = _safe_int((cogs_summary or {}).get("cogs_ready_count"))
+    cogs_pending_count = _safe_int((cogs_summary or {}).get("cogs_pending_count"))
+    cogs_invalid_count = _safe_int((cogs_summary or {}).get("cogs_invalid_count"))
+    margin_ready_count = _safe_int((cogs_summary or {}).get("margin_ready_count"))
+
+    if cogs_ready_count == 0 and not summary_frame.empty and "cogs_status" in summary_frame.columns:
+        cogs_ready_count = int(summary_frame["cogs_status"].fillna("").astype(str).eq("COGS_READY").sum())
+    if cogs_pending_count == 0 and not summary_frame.empty and "cogs_status" in summary_frame.columns:
+        cogs_pending_count = int(summary_frame["cogs_status"].fillna("").astype(str).eq("COGS_PENDING").sum())
+    if cogs_invalid_count == 0 and not summary_frame.empty and "cogs_status" in summary_frame.columns:
+        cogs_invalid_count = int(summary_frame["cogs_status"].fillna("").astype(str).eq("COGS_INVALID").sum())
+    if margin_ready_count == 0 and not summary_frame.empty and "profit_readiness" in summary_frame.columns:
+        margin_ready_count = int(summary_frame["profit_readiness"].fillna("").astype(str).eq("READY_FOR_MARGIN_CHECK").sum())
+
+    cols = st.columns(4)
+    cols[0].metric("COGS ready", str(cogs_ready_count))
+    cols[1].metric("COGS pending", str(cogs_pending_count))
+    cols[2].metric("COGS invalid", str(cogs_invalid_count))
+    cols[3].metric("Margin ready", str(margin_ready_count))
 
 
 def _render_monthly_sync_diagnostics(run_summary: dict[str, Any] | None) -> None:
@@ -677,19 +713,28 @@ def _render_monthly_drilldown(summary_frame: pd.DataFrame, orders_frame: pd.Data
 def _render_monthly_control_tower() -> None:
     st.subheader("API Monthly Control Tower")
     monthly_flags = _load_monthly_required_outputs()
+    cogs_flags = _load_cogs_join_outputs()
     run_summary = _load_monthly_json()
+    cogs_join_summary = _safe_json_load(_output_dir() / COGS_JOIN_SUMMARY_JSON_FILENAME)
     return_event_detail_frame = _load_monthly_frame(RETURN_EVENT_DETAIL_FILENAME)
     return_event_summary_frame = _load_monthly_frame(RETURN_EVENT_SUMMARY_FILENAME)
     sales_cohort_orders_frame = _load_monthly_frame(SALES_COHORT_ORDER_DETAIL_FILENAME)
     sales_cohort_summary_frame = _load_monthly_frame(SALES_COHORT_SUMMARY_FILENAME)
     legacy_summary_frame = _load_monthly_frame(MONTHLY_SUMMARY_FILENAME)
+    cogs_summary_frame = _load_monthly_frame(MONTHLY_SUMMARY_WITH_COGS_FILENAME_ALIAS)
 
     if not all(monthly_flags.values()):
         _show_monthly_sync_help()
         st.caption("Monthly outputs missing: " + ", ".join(sorted(name for name, exists in monthly_flags.items() if not exists)))
         return
 
-    summary_frame = sales_cohort_summary_frame if not sales_cohort_summary_frame.empty else legacy_summary_frame
+    summary_frame = (
+        cogs_summary_frame
+        if (cogs_flags or {}).get(MONTHLY_SUMMARY_WITH_COGS_FILENAME_ALIAS)
+        else sales_cohort_summary_frame
+        if not sales_cohort_summary_frame.empty
+        else legacy_summary_frame
+    )
     st.caption(
         f"date_from: {_safe_text((run_summary or {}).get('date_from'))} | "
         f"date_to: {_safe_text((run_summary or {}).get('date_to'))} | "
@@ -705,8 +750,77 @@ def _render_monthly_control_tower() -> None:
         f"join cache hits: {_safe_int((run_summary or {}).get('join_cache', {}).get('cache_hit_count'))} | "
         f"live join lookups: {_safe_int((run_summary or {}).get('join_cache', {}).get('live_join_lookups_attempted'))}"
     )
-    st.info("P&L status = disabled / Reports API blocked | COGS status = pending/manual | Google demand status = pending/API/cache later")
+    st.info("COGS is internal/manual data. Flipkart API does not provide purchase cost. P&L remains unavailable because Reports API is blocked.")
     st.code(".\\run_flipkart_api_monthly_sync_large.ps1", language="powershell")
+    if not all(cogs_flags.values()):
+        st.info("Run the manual COGS join when data is ready.")
+
+    _render_cogs_status_cards(cogs_join_summary, summary_frame)
+
+    cogs_status_options = sorted(
+        {
+            _safe_text(value)
+            for value in summary_frame["cogs_status"].dropna().unique()
+            if _safe_text(value)
+        }
+    ) if "cogs_status" in summary_frame.columns else []
+    profit_readiness_options = sorted(
+        {
+            _safe_text(value)
+            for value in summary_frame["profit_readiness"].dropna().unique()
+            if _safe_text(value)
+        }
+    ) if "profit_readiness" in summary_frame.columns else []
+    provisional_action_options = sorted(
+        {
+            _safe_text(value)
+            for value in summary_frame["provisional_action"].dropna().unique()
+            if _safe_text(value)
+        }
+    ) if "provisional_action" in summary_frame.columns else []
+    decision_confidence_options = sorted(
+        {
+            _safe_text(value)
+            for value in summary_frame["decision_confidence"].dropna().unique()
+            if _safe_text(value)
+        }
+    ) if "decision_confidence" in summary_frame.columns else []
+
+    cogs_status_filter = (
+        st.multiselect("cogs_status filter", cogs_status_options, default=cogs_status_options, key="api_monthly_cogs_status_filter")
+        if cogs_status_options
+        else []
+    )
+    profit_readiness_filter = (
+        st.multiselect(
+            "profit_readiness filter",
+            profit_readiness_options,
+            default=profit_readiness_options,
+            key="api_monthly_profit_readiness_filter",
+        )
+        if profit_readiness_options
+        else []
+    )
+    provisional_action_filter = (
+        st.multiselect(
+            "provisional_action filter",
+            provisional_action_options,
+            default=provisional_action_options,
+            key="api_monthly_provisional_action_filter",
+        )
+        if provisional_action_options
+        else []
+    )
+    decision_confidence_filter = (
+        st.multiselect(
+            "decision_confidence filter",
+            decision_confidence_options,
+            default=decision_confidence_options,
+            key="api_monthly_decision_confidence_filter",
+        )
+        if decision_confidence_options
+        else []
+    )
 
     tab_return_event, tab_sales_cohort, tab_diagnostics = st.tabs([
         "Return Event Intelligence",
@@ -720,7 +834,16 @@ def _render_monthly_control_tower() -> None:
     with tab_sales_cohort:
         _render_sales_cohort_return_rate(run_summary, sales_cohort_summary_frame, sales_cohort_orders_frame)
         st.subheader("Legacy Combined Summary")
-        if summary_frame.empty:
+        filtered_summary_frame = summary_frame.copy()
+        if cogs_status_filter and "cogs_status" in filtered_summary_frame.columns:
+            filtered_summary_frame = filtered_summary_frame[filtered_summary_frame["cogs_status"].fillna("").astype(str).isin(cogs_status_filter)]
+        if profit_readiness_filter and "profit_readiness" in filtered_summary_frame.columns:
+            filtered_summary_frame = filtered_summary_frame[filtered_summary_frame["profit_readiness"].fillna("").astype(str).isin(profit_readiness_filter)]
+        if provisional_action_filter and "provisional_action" in filtered_summary_frame.columns:
+            filtered_summary_frame = filtered_summary_frame[filtered_summary_frame["provisional_action"].fillna("").astype(str).isin(provisional_action_filter)]
+        if decision_confidence_filter and "decision_confidence" in filtered_summary_frame.columns:
+            filtered_summary_frame = filtered_summary_frame[filtered_summary_frame["decision_confidence"].fillna("").astype(str).isin(decision_confidence_filter)]
+        if filtered_summary_frame.empty:
             st.info("No combined summary rows are available.")
         else:
             display_columns = [
@@ -728,23 +851,40 @@ def _render_monthly_control_tower() -> None:
                 "fsn",
                 "sku",
                 "product_title",
+                "ordered_qty",
                 "customer_return_rate",
                 "courier_return_rate",
+                "cogs",
+                "estimated_unit_cost",
+                "gross_selling_price",
+                "estimated_gross_margin",
+                "estimated_gross_margin_pct",
+                "cogs_status",
+                "profit_readiness",
+                "provisional_action",
+                "decision_confidence",
                 "total_return_rate",
                 "denominator_status",
                 "suggested_action",
                 "action_reason",
             ]
-            existing_columns = [column for column in display_columns if column in summary_frame.columns]
+            existing_columns = [column for column in display_columns if column in filtered_summary_frame.columns]
             st.dataframe(
                 _display_monthly_rate_frame(
-                    _prepare_display_frame(summary_frame[existing_columns], string_columns=existing_columns)
+                    _prepare_display_frame(filtered_summary_frame[existing_columns], string_columns=existing_columns)
                 ),
                 use_container_width=True,
             )
 
     with tab_diagnostics:
         _render_monthly_sync_diagnostics(run_summary)
+        st.subheader("COGS File Coverage")
+        st.json(
+            {
+                "monthly_summary_with_cogs": _bool_text((cogs_flags or {}).get(MONTHLY_SUMMARY_WITH_COGS_FILENAME_ALIAS)),
+                "cogs_join_summary": _bool_text((cogs_flags or {}).get(COGS_JOIN_SUMMARY_JSON_FILENAME)),
+            }
+        )
         if run_summary and run_summary.get("semantic_warning"):
             st.warning(_safe_text(run_summary.get("semantic_warning")))
         st.subheader("File Coverage")
@@ -755,6 +895,7 @@ def _render_monthly_control_tower() -> None:
                 "sales_cohort_order_detail": _bool_text((monthly_flags or {}).get(SALES_COHORT_ORDER_DETAIL_FILENAME)),
                 "sales_cohort_summary": _bool_text((monthly_flags or {}).get(SALES_COHORT_SUMMARY_FILENAME)),
                 "combined_summary": _bool_text((monthly_flags or {}).get(MONTHLY_SUMMARY_FILENAME)),
+                "combined_summary_with_cogs": _bool_text((cogs_flags or {}).get(MONTHLY_SUMMARY_WITH_COGS_FILENAME_ALIAS)),
             }
         )
 
