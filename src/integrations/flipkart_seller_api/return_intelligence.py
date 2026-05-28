@@ -34,6 +34,9 @@ RETURN_RATE_OUTPUT_FILENAME = "api_return_rate_summary.csv"
 RETURN_RATE_JSON_FILENAME = "api_return_rate_summary.json"
 OVERLAP_DIAGNOSTIC_JSON_FILENAME = "api_return_rate_overlap_diagnostic.json"
 MISSING_DENOMINATOR_CSV_FILENAME = "api_return_rate_missing_denominator.csv"
+DENOMINATOR_DETAIL_FILENAME = "api_order_denominator_detail.csv"
+DENOMINATOR_SUMMARY_FILENAME = "api_order_denominator_summary.csv"
+DENOMINATOR_JSON_FILENAME = "api_order_denominator_summary.json"
 
 SAMPLE_SUMMARY_FILENAME = "api_return_sample_summary.csv"
 SAMPLE_JOIN_FILENAME = "api_return_order_item_join_sample.csv"
@@ -129,6 +132,16 @@ def _safe_text(value: Any) -> str:
     if value in (None, ""):
         return ""
     return str(value).strip()
+
+
+def _safe_json_load(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _extract_items(payload: Any) -> list[dict[str, Any]]:
@@ -771,6 +784,7 @@ def _build_overlap_diagnostic(
     denominator_rows: list[dict[str, Any]],
     populated_rate_rows: int,
     missing_denominator_rows: int,
+    overlap_before: int | None = None,
 ) -> dict[str, Any]:
     return_skus = set(_unique_text_values(return_rows, "sku"))
     denominator_skus = set(_unique_text_values(denominator_rows, "sku"))
@@ -786,6 +800,8 @@ def _build_overlap_diagnostic(
         "denominator_fsn_count": len(denominator_fsns),
         "overlap_sku_count": len(return_skus & denominator_skus),
         "overlap_fsn_count": len(return_fsns & denominator_fsns),
+        "overlap_before": overlap_before if overlap_before is not None else 0,
+        "overlap_after": len(return_skus & denominator_skus),
         "missing_denominator_return_rows": missing_denominator_rows,
         "populated_rate_rows": populated_rate_rows,
         "calculated_at": utc_now(),
@@ -795,9 +811,13 @@ def _build_overlap_diagnostic(
 def calculate_return_rates_with_denominator(date_from: str | None, date_to: str | None) -> dict[str, Any]:
     config = load_config()
     return_summary_path = config.output_dir / SUMMARY_OUTPUT_FILENAME
-    denominator_summary_path = config.output_dir / "api_order_denominator_summary.csv"
+    denominator_detail_path = config.output_dir / DENOMINATOR_DETAIL_FILENAME
+    denominator_summary_path = config.output_dir / DENOMINATOR_SUMMARY_FILENAME
+    denominator_json_path = config.output_dir / DENOMINATOR_JSON_FILENAME
     overlap_path = config.output_dir / OVERLAP_DIAGNOSTIC_JSON_FILENAME
     missing_denominator_path = config.output_dir / MISSING_DENOMINATOR_CSV_FILENAME
+    previous_overlap = _safe_json_load(overlap_path)
+    overlap_before = _safe_int((previous_overlap or {}).get("overlap_sku_count") or (previous_overlap or {}).get("overlap_after"))
 
     if not return_summary_path.exists():
         empty_overlap = {
@@ -810,6 +830,8 @@ def calculate_return_rates_with_denominator(date_from: str | None, date_to: str 
             "denominator_fsn_count": 0,
             "overlap_sku_count": 0,
             "overlap_fsn_count": 0,
+            "overlap_before": overlap_before,
+            "overlap_after": 0,
             "missing_denominator_return_rows": 0,
             "populated_rate_rows": 0,
             "calculated_at": utc_now(),
@@ -831,6 +853,8 @@ def calculate_return_rates_with_denominator(date_from: str | None, date_to: str 
             "denominator_fsn_count": 0,
             "overlap_sku_count": 0,
             "overlap_fsn_count": 0,
+            "overlap_before": overlap_before,
+            "overlap_after": 0,
             "missing_denominator_return_rows": 0,
             "populated_rate_rows": 0,
             "output_paths": {},
@@ -840,9 +864,24 @@ def calculate_return_rates_with_denominator(date_from: str | None, date_to: str 
     with return_summary_path.open("r", encoding="utf-8", newline="") as handle:
         return_rows = list(csv.DictReader(handle))
 
+    denominator_detail_rows: list[dict[str, Any]] = []
     denominator_available = denominator_summary_path.exists()
     denominator_rows: list[dict[str, Any]] = []
     denominator_map: dict[tuple[str, str], dict[str, Any]] = {}
+    denominator_mode = "MISSING_DENOMINATOR"
+    wider_mode_order_rows = 0
+    sku_targeted_order_rows = 0
+    if denominator_json_path.exists():
+        denominator_json = _safe_json_load(denominator_json_path) or {}
+        denominator_mode = _safe_text(denominator_json.get("denominator_mode") or denominator_json.get("mode")) or denominator_mode
+        wider_mode_order_rows = _safe_int(denominator_json.get("wider_mode_order_rows"))
+        sku_targeted_order_rows = _safe_int(denominator_json.get("sku_targeted_order_rows"))
+    if denominator_detail_path.exists():
+        with denominator_detail_path.open("r", encoding="utf-8", newline="") as handle:
+            denominator_detail_rows = list(csv.DictReader(handle))
+        if denominator_detail_rows:
+            wider_mode_order_rows = sum(1 for row in denominator_detail_rows if _safe_text(row.get("denominator_source")) in {"wider", "standard"})
+            sku_targeted_order_rows = sum(1 for row in denominator_detail_rows if _safe_text(row.get("denominator_source")) == "sku-targeted")
     if denominator_available:
         with denominator_summary_path.open("r", encoding="utf-8", newline="") as handle:
             denominator_rows = list(csv.DictReader(handle))
@@ -921,10 +960,13 @@ def calculate_return_rates_with_denominator(date_from: str | None, date_to: str 
     _write_csv(missing_denominator_rows, missing_denominator_path, RETURN_RATE_COLUMNS)
     overlap_json = _build_overlap_diagnostic(return_rows, denominator_rows, len(output_rows) - len(missing_denominator_rows), len(missing_denominator_rows))
     overlap_json["status"] = "SUCCESS_WITH_WARNINGS" if missing_denominator_rows else "SUCCESS"
+    overlap_json["overlap_before"] = overlap_before
+    overlap_json["overlap_after"] = overlap_json.get("overlap_sku_count", 0)
     _write_json(overlap_path, overlap_json)
     output_json = {
         "status": "SUCCESS" if denominator_available and not missing_denominator_rows else "SUCCESS_WITH_WARNINGS",
         "denominator_status": "READY" if denominator_available and not missing_denominator_rows else "MISSING_DENOMINATOR",
+        "denominator_mode": denominator_mode,
         "date_from": date_from or "",
         "date_to": date_to or "",
         "return_rate_summary_rows": len(output_rows),
@@ -938,13 +980,21 @@ def calculate_return_rates_with_denominator(date_from: str | None, date_to: str 
         "denominator_fsn_count": overlap_json["denominator_fsn_count"],
         "overlap_sku_count": overlap_json["overlap_sku_count"],
         "overlap_fsn_count": overlap_json["overlap_fsn_count"],
+        "overlap_before": overlap_before,
+        "overlap_after": overlap_json.get("overlap_after", 0),
         "missing_denominator_return_rows": len(missing_denominator_rows),
         "populated_rate_rows": len(output_rows) - len(missing_denominator_rows),
+        "wider_mode_order_rows": wider_mode_order_rows,
+        "sku_targeted_order_rows": sku_targeted_order_rows,
+        "denominator_detail_rows": len(denominator_detail_rows),
         "output_paths": {
             "return_rate_summary_csv": str(output_csv_path),
             "return_rate_summary_json": str(output_json_path),
             "overlap_diagnostic_json": str(overlap_path),
             "missing_denominator_csv": str(missing_denominator_path),
+            "denominator_detail_csv": str(denominator_detail_path),
+            "denominator_summary_csv": str(denominator_summary_path),
+            "denominator_json": str(denominator_json_path),
         },
         "warnings": [] if denominator_available and not missing_denominator_rows else (
             ["Order denominator summary is missing."]

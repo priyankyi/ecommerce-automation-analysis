@@ -21,6 +21,7 @@ def main() -> int:
     payload = {
         "status": report.get("status") or "ERROR",
         "denominator_status": report.get("denominator_status") or "MISSING_DENOMINATOR",
+        "denominator_mode": report.get("denominator_mode") or "",
         "date_from": report.get("date_from") or "",
         "date_to": report.get("date_to") or "",
         "return_rate_summary_rows": report.get("return_rate_summary_rows") or 0,
@@ -34,8 +35,12 @@ def main() -> int:
         "denominator_fsn_count": report.get("denominator_fsn_count") or 0,
         "overlap_sku_count": report.get("overlap_sku_count") or 0,
         "overlap_fsn_count": report.get("overlap_fsn_count") or 0,
+        "overlap_before": report.get("overlap_before") or 0,
+        "overlap_after": report.get("overlap_after") or 0,
         "missing_denominator_return_rows": report.get("missing_denominator_return_rows") or 0,
         "populated_rate_rows": report.get("populated_rate_rows") or 0,
+        "wider_mode_order_rows": report.get("wider_mode_order_rows") or 0,
+        "sku_targeted_order_rows": report.get("sku_targeted_order_rows") or 0,
         "output_paths": report.get("output_paths") or {},
         "warnings": report.get("warnings") or [],
     }

@@ -20,6 +20,8 @@ DIAGNOSTIC_CSV_FILENAME = "api_order_search_diagnostic.csv"
 DETAIL_OUTPUT_FILENAME = "api_order_denominator_detail.csv"
 SUMMARY_OUTPUT_FILENAME = "api_order_denominator_summary.csv"
 SUMMARY_JSON_FILENAME = "api_order_denominator_summary.json"
+SKU_TARGETED_DIAGNOSTIC_JSON_FILENAME = "api_sku_targeted_denominator_diagnostic.json"
+SKU_TARGETED_DIAGNOSTIC_CSV_FILENAME = "api_sku_targeted_denominator_diagnostic.csv"
 
 DETAIL_COLUMNS = [
     "order_item_id",
@@ -33,6 +35,8 @@ DETAIL_COLUMNS = [
     "order_status",
     "shipment_status",
     "courier_return",
+    "denominator_source",
+    "denominator_target_sku",
     "quantity",
     "fetched_at",
 ]
@@ -83,7 +87,7 @@ class SearchVariant:
     date_filter: str
 
 
-SKU_TARGETED_MAX_SKUS = 5
+SKU_TARGETED_MAX_SKUS = 20
 SKU_TARGETED_MAX_REQUESTS = 10
 
 
@@ -618,12 +622,13 @@ def _load_unique_skus_from_csv(path: Path) -> list[str]:
     return []
 
 
-def _load_target_skus(test_sku: str | None, sku_list_csv: str | None) -> list[str]:
+def _load_target_skus(test_sku: str | None, sku_list_csv: str | None, max_skus: int | None = None) -> list[str]:
     if test_sku:
         return [_safe_text(test_sku)]
     sku_path = _resolve_output_path(sku_list_csv) if sku_list_csv else load_config().output_dir / "api_return_intelligence_summary.csv"
     skus = _load_unique_skus_from_csv(sku_path) if sku_path else []
-    return skus[:SKU_TARGETED_MAX_SKUS]
+    cap = max(1, min(SKU_TARGETED_MAX_SKUS, int(max_skus or SKU_TARGETED_MAX_SKUS)))
+    return skus[:cap]
 
 
 def _build_order_date_variant(
@@ -662,6 +667,45 @@ def _dedupe_rows_by_order_item_id(rows: list[dict[str, Any]]) -> list[dict[str, 
     return deduped
 
 
+def _row_identity_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
+    order_item_id = _safe_text(row.get("order_item_id"))
+    if order_item_id:
+        return (order_item_id, "", "", "")
+    return (
+        "",
+        _safe_text(row.get("sku")),
+        _safe_text(row.get("fsn")),
+        "|".join(
+            value
+            for value in (
+                _safe_text(row.get("order_id")),
+                _safe_text(row.get("shipment_id")),
+            )
+            if value
+        ),
+    )
+
+
+def _dedupe_rows_with_fallback(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen_order_item_ids: set[str] = set()
+    seen_fallback: set[tuple[str, str, str, str]] = set()
+    deduped: list[dict[str, Any]] = []
+    for row in rows:
+        order_item_id = _safe_text(row.get("order_item_id"))
+        if order_item_id:
+            if order_item_id in seen_order_item_ids:
+                continue
+            seen_order_item_ids.add(order_item_id)
+            deduped.append(row)
+            continue
+        fallback_key = _row_identity_key(row)
+        if fallback_key in seen_fallback:
+            continue
+        seen_fallback.add(fallback_key)
+        deduped.append(row)
+    return deduped
+
+
 def _normalize_denominator_row(row: dict[str, Any]) -> dict[str, Any] | None:
     order_item_id = _safe_text(_pick(row, "orderItemId", "order_item_id"))
     if not order_item_id:
@@ -678,6 +722,8 @@ def _normalize_denominator_row(row: dict[str, Any]) -> dict[str, Any] | None:
         "order_status": _safe_text(_pick(row, "orderStatus", "order_status", "status")),
         "shipment_status": _safe_text(_pick(row, "shipmentStatus", "shipment_status")),
         "courier_return": _safe_text(_pick(row, "courierReturn", "courier_return")),
+        "denominator_source": _safe_text(_pick(row, "denominator_source")),
+        "denominator_target_sku": _safe_text(_pick(row, "denominator_target_sku")),
         "quantity": _safe_number(_pick(row, "quantity", "qty")),
         "selling_price": _safe_number(_pick(row, "sellingPrice", "selling_price", "salePrice", "itemPrice")),
         "fetched_at": utc_now(),
@@ -714,11 +760,13 @@ def _cache_denominator_row(row: dict[str, Any]) -> None:
     )
 
 
-def _extract_rows_from_response(payload: Any) -> list[dict[str, Any]]:
+def _extract_rows_from_response(payload: Any, denominator_source: str = "", denominator_target_sku: str = "") -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for row in _flatten_order_item_records(payload):
         normalized = _normalize_denominator_row(row)
         if normalized:
+            normalized["denominator_source"] = denominator_source
+            normalized["denominator_target_sku"] = denominator_target_sku
             rows.append(normalized)
     return rows
 
@@ -731,6 +779,10 @@ def _fetch_variant_pages(
 ) -> dict[str, Any]:
     endpoint = _safe_text(variant.get("endpoint"))
     request_body = variant.get("params_safe") or {}
+    filter_body = request_body.get("filter") if isinstance(request_body, dict) else {}
+    sku_values = filter_body.get("sku") if isinstance(filter_body, dict) else None
+    denominator_target_sku = _safe_text(sku_values[0]) if isinstance(sku_values, list) and sku_values else ""
+    denominator_source = _safe_text(variant.get("range_label")) or "standard"
     seen_order_item_ids: set[str] = set()
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -745,7 +797,7 @@ def _fetch_variant_pages(
                 break
             result = client.get(next_url)
 
-        page_rows = _extract_rows_from_response(result.get("data"))
+        page_rows = _extract_rows_from_response(result.get("data"), denominator_source=denominator_source, denominator_target_sku=denominator_target_sku)
         if not page_rows:
             if result.get("status") != "READY":
                 warnings.append("Live shipment/order search was unavailable for denominator sync.")
@@ -826,6 +878,7 @@ def fetch_order_items_for_denominator(
     date_filter: str | None = None,
     mode: str = "standard",
     lookback_days: int = 0,
+    max_skus: int = SKU_TARGETED_MAX_SKUS,
     test_sku: str | None = None,
     sku_list_csv: str | None = None,
 ) -> dict[str, Any]:
@@ -836,21 +889,30 @@ def fetch_order_items_for_denominator(
     all_rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     search_variants: list[dict[str, Any]] = []
+    sku_results: list[dict[str, Any]] = []
     target_sku_count = 0
 
     if mode == "sku-targeted":
-        target_skus = _load_target_skus(test_sku, sku_list_csv)
-        target_sku_count = len(target_skus[:SKU_TARGETED_MAX_SKUS])
+        target_skus = _load_target_skus(test_sku, sku_list_csv, max_skus=max_skus)
+        target_sku_count = len(target_skus)
         if not target_skus:
             warnings.append("No target SKUs were available for sku-targeted denominator sync.")
         request_cap = max(1, min(SKU_TARGETED_MAX_REQUESTS, safe_max_pages * max(1, len(target_skus))))
         pages_per_sku = max(1, min(safe_max_pages, max(1, request_cap // max(1, len(target_skus)))))
-        for sku in target_skus[:SKU_TARGETED_MAX_SKUS]:
+        for sku in target_skus:
             variant = _build_order_date_variant(effective_date_from, effective_date_to, safe_page_size, sku=sku, mode_label=mode)
             payload = _fetch_variant_pages(client, variant.__dict__, max_pages=pages_per_sku, page_size=safe_page_size)
             search_variants.append(variant.__dict__)
             all_rows.extend(payload.get("rows") or [])
             warnings.extend(payload.get("warnings") or [])
+            sku_results.append(
+                {
+                    "sku": sku,
+                    "status": payload.get("status") or "ERROR",
+                    "rows_seen": len(payload.get("rows") or []),
+                    "warnings": payload.get("warnings") or [],
+                }
+            )
             if len(search_variants) * pages_per_sku >= request_cap:
                 break
     else:
@@ -860,7 +922,7 @@ def fetch_order_items_for_denominator(
         all_rows.extend(payload.get("rows") or [])
         warnings.extend(payload.get("warnings") or [])
 
-    rows = _dedupe_rows_by_order_item_id(all_rows)
+    rows = _dedupe_rows_with_fallback(all_rows)
     if not rows:
         warnings.append("No working orders.orderDate denominator rows were returned.")
 
@@ -874,12 +936,66 @@ def fetch_order_items_for_denominator(
         "rows_seen": len(rows),
         "search_variant": search_variants[0] if search_variants else None,
         "search_variants": search_variants,
+        "sku_results": sku_results,
         "mode": mode,
         "lookback_days": max(0, int(lookback_days or 0)),
         "target_sku_count": target_sku_count,
         "warnings": warnings,
         "fetched_at": utc_now(),
     }
+
+
+def _overlap_metrics(return_rows: list[dict[str, Any]], denominator_rows: list[dict[str, Any]]) -> dict[str, int]:
+    return_skus = {value for value in (_safe_text(row.get("sku")) for row in return_rows) if value}
+    denominator_skus = {value for value in (_safe_text(row.get("sku")) for row in denominator_rows) if value}
+    return_fsns = {value for value in (_safe_text(row.get("fsn")) for row in return_rows) if value}
+    denominator_fsns = {value for value in (_safe_text(row.get("fsn")) for row in denominator_rows) if value}
+    return {
+        "return_sku_count": len(return_skus),
+        "denominator_sku_count": len(denominator_skus),
+        "return_fsn_count": len(return_fsns),
+        "denominator_fsn_count": len(denominator_fsns),
+        "overlap_sku_count": len(return_skus & denominator_skus),
+        "overlap_fsn_count": len(return_fsns & denominator_fsns),
+    }
+
+
+def _write_sku_targeted_diagnostic(
+    return_summary_rows: list[dict[str, Any]],
+    denominator_rows_before: list[dict[str, Any]],
+    denominator_rows_after: list[dict[str, Any]],
+    target_sku_count: int,
+    sku_results: list[dict[str, Any]],
+    warnings: list[str],
+    order_item_rows_added: int,
+) -> dict[str, Any]:
+    config = load_config()
+    before_metrics = _overlap_metrics(return_summary_rows, denominator_rows_before) if return_summary_rows else {}
+    after_metrics = _overlap_metrics(return_summary_rows, denominator_rows_after) if return_summary_rows else {}
+    sku_success_count = sum(1 for row in sku_results if _safe_int(row.get("rows_seen")) > 0 and _safe_text(row.get("status")) in {"SUCCESS", "SUCCESS_WITH_WARNINGS"})
+    sku_no_rows_count = sum(1 for row in sku_results if _safe_int(row.get("rows_seen")) == 0 and _safe_text(row.get("status")) in {"SUCCESS", "SUCCESS_WITH_WARNINGS"})
+    sku_error_count = sum(1 for row in sku_results if _safe_text(row.get("status")) == "ERROR")
+    payload = {
+        "status": "SUCCESS_WITH_WARNINGS" if warnings else "SUCCESS",
+        "sku_count_requested": target_sku_count,
+        "sku_count_tested": len(sku_results),
+        "sku_success_count": sku_success_count,
+        "sku_no_rows_count": sku_no_rows_count,
+        "sku_error_count": sku_error_count,
+        "order_item_rows_added": order_item_rows_added,
+        "unique_order_item_rows_after_dedupe": len(denominator_rows_after),
+        "overlap_before": before_metrics.get("overlap_sku_count", 0) if return_summary_rows else 0,
+        "overlap_after": after_metrics.get("overlap_sku_count", 0) if return_summary_rows else 0,
+        "warnings": warnings,
+        "calculated_at": utc_now(),
+    }
+    json_path = _write_json(config.output_dir / SKU_TARGETED_DIAGNOSTIC_JSON_FILENAME, payload)
+    _write_csv([payload], config.output_dir / SKU_TARGETED_DIAGNOSTIC_CSV_FILENAME, list(payload))
+    payload["output_paths"] = {
+        "diagnostic_json": str(json_path),
+        "diagnostic_csv": str(config.output_dir / SKU_TARGETED_DIAGNOSTIC_CSV_FILENAME),
+    }
+    return payload
 
 
 def build_order_denominator_summary(
@@ -892,23 +1008,84 @@ def build_order_denominator_summary(
     date_filter: str | None = None,
     mode: str = "standard",
     lookback_days: int = 0,
+    max_skus: int = SKU_TARGETED_MAX_SKUS,
     test_sku: str | None = None,
     sku_list_csv: str | None = None,
 ) -> dict[str, Any]:
-    payload = fetch_order_items_for_denominator(
-        date_from=date_from,
-        date_to=date_to,
-        max_pages=max_pages,
-        page_size=page_size,
-        shipment_search_mode=shipment_search_mode,
-        shipment_type=shipment_type,
-        date_filter=date_filter,
-        mode=mode,
-        lookback_days=lookback_days,
-        test_sku=test_sku,
-        sku_list_csv=sku_list_csv,
-    )
-    rows = list(payload.get("rows") or [])
+    config = load_config()
+    return_summary_path = config.output_dir / "api_return_intelligence_summary.csv"
+    return_summary_rows: list[dict[str, Any]] = []
+    if return_summary_path.exists():
+        with return_summary_path.open("r", encoding="utf-8", newline="") as handle:
+            return_summary_rows = list(csv.DictReader(handle))
+
+    wider_payload: dict[str, Any] | None = None
+    sku_payload: dict[str, Any] | None = None
+    if mode == "sku-targeted":
+        wider_payload = fetch_order_items_for_denominator(
+            date_from=date_from,
+            date_to=date_to,
+            max_pages=max_pages,
+            page_size=page_size,
+            shipment_search_mode=shipment_search_mode,
+            shipment_type=shipment_type,
+            date_filter=date_filter,
+            mode="wider",
+            lookback_days=lookback_days,
+            max_skus=max_skus,
+            test_sku=test_sku,
+            sku_list_csv=sku_list_csv,
+        )
+        sku_payload = fetch_order_items_for_denominator(
+            date_from=date_from,
+            date_to=date_to,
+            max_pages=max_pages,
+            page_size=page_size,
+            shipment_search_mode=shipment_search_mode,
+            shipment_type=shipment_type,
+            date_filter=date_filter,
+            mode=mode,
+            lookback_days=lookback_days,
+            max_skus=max_skus,
+            test_sku=test_sku,
+            sku_list_csv=sku_list_csv,
+        )
+        combined_rows = list((wider_payload.get("rows") or [])) + list((sku_payload.get("rows") or []))
+        rows = _dedupe_rows_with_fallback(combined_rows)
+        payload = {
+            "status": "SUCCESS_WITH_WARNINGS" if (wider_payload.get("warnings") or sku_payload.get("warnings")) else "SUCCESS",
+            "date_from": date_from or "",
+            "date_to": date_to or "",
+            "effective_date_from": wider_payload.get("effective_date_from") or sku_payload.get("effective_date_from") or "",
+            "effective_date_to": wider_payload.get("effective_date_to") or sku_payload.get("effective_date_to") or "",
+            "rows": rows,
+            "rows_seen": len(rows),
+            "search_variant": wider_payload.get("search_variant") or {},
+            "search_variants": list(wider_payload.get("search_variants") or []) + list(sku_payload.get("search_variants") or []),
+            "sku_results": list(sku_payload.get("sku_results") or []),
+            "mode": mode,
+            "lookback_days": max(0, int(lookback_days or 0)),
+            "target_sku_count": sku_payload.get("target_sku_count") or 0,
+            "warnings": list(wider_payload.get("warnings") or []) + list(sku_payload.get("warnings") or []),
+            "fetched_at": utc_now(),
+        }
+    else:
+        payload = fetch_order_items_for_denominator(
+            date_from=date_from,
+            date_to=date_to,
+            max_pages=max_pages,
+            page_size=page_size,
+            shipment_search_mode=shipment_search_mode,
+            shipment_type=shipment_type,
+            date_filter=date_filter,
+            mode=mode,
+            lookback_days=lookback_days,
+            max_skus=max_skus,
+            test_sku=test_sku,
+            sku_list_csv=sku_list_csv,
+        )
+        rows = list(payload.get("rows") or [])
+
     calculated_at = utc_now()
 
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
@@ -938,14 +1115,29 @@ def build_order_denominator_summary(
     summary_path = _write_csv(summary_rows, config.output_dir / SUMMARY_OUTPUT_FILENAME, SUMMARY_COLUMNS)
     denominator_status = "READY" if rows else "MISSING_DENOMINATOR"
     status = payload.get("status") if payload.get("status") else ("SUCCESS_WITH_WARNINGS" if payload.get("warnings") else "SUCCESS")
+    sku_targeted_diagnostic = None
+    if mode == "sku-targeted":
+        before_rows = list((wider_payload.get("rows") or [])) if wider_payload else []
+        sku_targeted_diagnostic = _write_sku_targeted_diagnostic(
+            return_summary_rows=return_summary_rows,
+            denominator_rows_before=before_rows,
+            denominator_rows_after=rows,
+            target_sku_count=payload.get("target_sku_count") or 0,
+            sku_results=list(sku_payload.get("sku_results") or []) if sku_payload else [],
+            warnings=list(payload.get("warnings") or []),
+            order_item_rows_added=max(0, len(rows) - len(before_rows)),
+        )
     summary_json = {
         "status": status,
         "date_from": date_from or "",
         "date_to": date_to or "",
         "effective_date_from": payload.get("effective_date_from") or "",
         "effective_date_to": payload.get("effective_date_to") or "",
+        "denominator_mode": mode,
         "order_item_rows": len(rows),
         "summary_rows": len(summary_rows),
+        "wider_mode_order_rows": len(wider_payload.get("rows") or []) if wider_payload else len(rows),
+        "sku_targeted_order_rows": len(sku_payload.get("rows") or []) if sku_payload else 0,
         "sku_found_count": sum(1 for row in rows if _safe_text(row.get("sku"))),
         "fsn_found_count": sum(1 for row in rows if _safe_text(row.get("fsn"))),
         "denominator_status": denominator_status,
@@ -961,6 +1153,10 @@ def build_order_denominator_summary(
         "warnings": payload.get("warnings") or ([] if rows else ["No working shipment/order search variant found."]),
         "calculated_at": calculated_at,
     }
+    if sku_targeted_diagnostic:
+        summary_json["sku_targeted_diagnostic"] = sku_targeted_diagnostic
+        summary_json["output_paths"]["sku_targeted_diagnostic_json"] = sku_targeted_diagnostic["output_paths"]["diagnostic_json"]
+        summary_json["output_paths"]["sku_targeted_diagnostic_csv"] = sku_targeted_diagnostic["output_paths"]["diagnostic_csv"]
     summary_json_path = _write_json(config.output_dir / SUMMARY_JSON_FILENAME, summary_json)
     summary_json["output_paths"]["summary_json"] = str(summary_json_path)
     return summary_json

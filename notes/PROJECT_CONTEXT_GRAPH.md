@@ -1260,6 +1260,36 @@ python -m src.safety.check_repo_safety
 - Next problem: overlap-aware denominator sync
 - Next Codex patch goal: add wider date-window support for denominator, add overlap diagnostics, add optional denominator modes, populate return rates only where denominator exists, keep `denominator_status` per row, do not fake return rates, do not touch the report dashboard, do not call Reports API, do not use write endpoints, and keep API P&L disabled
 
+### API Order Denominator Overlap-Aware Return Rates Verified - 2026-05-28
+- Latest verified result: `status=OVERLAP_AWARE_RETURN_RATES_READY`
+- Latest denominator result: `status=SUCCESS_WITH_WARNINGS`, `order_item_rows=21`, `summary_rows=20`, `mode=wider`, `lookback_days=30`
+- Latest denominator search variant: `name=orders.orderDate.wider`, `endpoint=/sellers/v2/orders/search`, `date_filter=orderDate`, `request_body.orderDate.fromDate=2026-04-01`, `request_body.orderDate.toDate=2026-05-02`
+- Latest return-rate result: `return_rate_summary_rows=34`, `customer_return_rate_populated_count=5`, `courier_return_rate_populated_count=5`
+- Latest overlap diagnostic: `return_summary_rows=34`, `denominator_summary_rows=20`, `return_sku_count=34`, `denominator_sku_count=20`, `return_fsn_count=34`, `denominator_fsn_count=20`, `overlap_sku_count=5`, `overlap_fsn_count=5`, `populated_rate_rows=5`, `missing_denominator_return_rows=29`
+- Latest interpretation: the return-rate engine works where denominator rows exist, but wider orderDate search only overlaps 5 out of 34 return FSN/SKU rows, so the current blocker is data coverage rather than formula logic
+- Safe output files written: `data/output/flipkart_api_pnl/api_order_denominator_detail.csv`, `data/output/flipkart_api_pnl/api_order_denominator_summary.csv`, `data/output/flipkart_api_pnl/api_order_denominator_summary.json`, `data/output/flipkart_api_pnl/api_return_rate_summary.csv`, `data/output/flipkart_api_pnl/api_return_rate_summary.json`, `data/output/flipkart_api_pnl/api_return_rate_overlap_diagnostic.json`, `data/output/flipkart_api_pnl/api_return_rate_missing_denominator.csv`
+- New isolated helpers added: `src/integrations/flipkart_seller_api/build_order_denominator.py`, `src/integrations/flipkart_seller_api/build_return_rates.py`, `src/integrations/flipkart_seller_api/verify_flipkart_api_pnl_isolation.py`, `src/integrations/flipkart_seller_api/order_denominator.py`
+- New safe PowerShell helper added: `run_flipkart_api_order_denominator_wider.ps1`
+- Streamlit API Return Intelligence page now shows `denominator_status`, order denominator row count, return summary rows, denominator summary rows, overlap SKU/FSN counts, populated rate rows, missing denominator rows, and populated customer/courier return rates without making API calls on page load
+- Isolation verifier now checks the wider denominator helper, overlap diagnostic redaction, and that write/action endpoints remain disabled
+- Validation completed: `py_compile=PASS`, `denominator=PASS`, `return_rates=PASS`, `isolation=PASS`, `safety=PASS`
+- Decision confirmed: `safe_to_build_pnl=false` because Reports API access is still blocked
+- Next step: build SKU-targeted denominator search from return-summary SKUs to improve overlap and increase populated return-rate rows toward 34
+- Required next flow: `api_return_intelligence_summary.csv -> extract return SKUs/FSNs -> safe SKU-filtered orders.search denominator queries -> build denominator for those SKUs -> recalculate customer_return_rate/courier_return_rate/total_return_rate -> show overlap coverage`
+- Guard rails: do not touch the current report-based Flipkart dashboard, do not touch the current Google Sheet, do not touch Google Ads, do not call Reports API, do not use write/action endpoints, do not print secrets/tokens/auth headers/customer data/raw payloads, and do not mass fetch
+
+### API SKU-Targeted Denominator Sync Verified - 2026-05-28
+- Latest verified result: `status=SUCCESS_WITH_WARNINGS`
+- Latest denominator build output: `date_from=2026-05-01`, `date_to=2026-05-02`, `mode=sku-targeted`, `lookback_days=60`, `max_skus=20`, `order_item_rows=21`, `summary_rows=20`
+- Latest denominator diagnostics: `sku_count_requested=20`, `sku_count_tested=10`, `sku_success_count=10`, `sku_no_rows_count=0`, `sku_error_count=0`, `order_item_rows_added=0`, `unique_order_item_rows_after_dedupe=21`
+- Latest overlap diagnostic: `overlap_before=5`, `overlap_after=5`, `populated_rate_rows=5`, `missing_denominator_return_rows=29`
+- Latest return-rate output: `return_rate_summary_rows=34`, `customer_return_rate_populated_count=5`, `courier_return_rate_populated_count=5`, `denominator_mode=sku-targeted`
+- Safe output files written: `data/output/flipkart_api_pnl/api_order_denominator_detail.csv`, `data/output/flipkart_api_pnl/api_order_denominator_summary.csv`, `data/output/flipkart_api_pnl/api_order_denominator_summary.json`, `data/output/flipkart_api_pnl/api_sku_targeted_denominator_diagnostic.csv`, `data/output/flipkart_api_pnl/api_sku_targeted_denominator_diagnostic.json`, `data/output/flipkart_api_pnl/api_return_rate_summary.csv`, `data/output/flipkart_api_pnl/api_return_rate_summary.json`, `data/output/flipkart_api_pnl/api_return_rate_overlap_diagnostic.json`, `data/output/flipkart_api_pnl/api_return_rate_missing_denominator.csv`
+- New isolated helper added: `run_flipkart_api_order_denominator_sku_targeted.ps1`
+- Validation completed: `py_compile=PASS`, `sku_targeted_denominator=PASS_WITH_WARNINGS`, `return_rates=PASS_WITH_WARNINGS`, `isolation=PASS`, `safety=PASS`
+- Decision unchanged: `safe_to_build_pnl=false`
+- Interpretation: sku-targeted queries were safe and read-only, but they did not improve overlap beyond the existing 5 matched return rows
+
 ## Strict Rules
 - Read this context file first in every new Codex chat
 - Do not delete existing files

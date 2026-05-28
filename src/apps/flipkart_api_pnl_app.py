@@ -26,10 +26,13 @@ RETURN_SUMMARY_FILENAME = "api_return_intelligence_summary.csv"
 RETURN_SUMMARY_JSON_FILENAME = "api_return_intelligence_summary.json"
 DENOMINATOR_SUMMARY_FILENAME = "api_order_denominator_summary.csv"
 DENOMINATOR_JSON_FILENAME = "api_order_denominator_summary.json"
+DENOMINATOR_DETAIL_FILENAME = "api_order_denominator_detail.csv"
 RETURN_RATE_SUMMARY_FILENAME = "api_return_rate_summary.csv"
 RETURN_RATE_JSON_FILENAME = "api_return_rate_summary.json"
 OVERLAP_JSON_FILENAME = "api_return_rate_overlap_diagnostic.json"
 MISSING_DENOMINATOR_FILENAME = "api_return_rate_missing_denominator.csv"
+SKU_TARGETED_DIAGNOSTIC_JSON_FILENAME = "api_sku_targeted_denominator_diagnostic.json"
+SKU_TARGETED_DIAGNOSTIC_CSV_FILENAME = "api_sku_targeted_denominator_diagnostic.csv"
 
 
 def password_gate() -> bool:
@@ -94,6 +97,7 @@ def main() -> None:
     detail_frame = _load_csv_frame(RETURN_DETAIL_FILENAME)
     summary_frame = _load_csv_frame(RETURN_SUMMARY_FILENAME)
     denominator_frame = _load_csv_frame(DENOMINATOR_SUMMARY_FILENAME)
+    denominator_detail_frame = _load_csv_frame(DENOMINATOR_DETAIL_FILENAME)
     return_rate_frame = _load_csv_frame(RETURN_RATE_SUMMARY_FILENAME)
     audit = _safe_json_load(audit_path)
     summary_json = _safe_json_load(summary_json_path)
@@ -102,6 +106,8 @@ def main() -> None:
     return_rate_json = _safe_json_load(_output_dir() / RETURN_RATE_JSON_FILENAME)
     overlap_json = _safe_json_load(_output_dir() / OVERLAP_JSON_FILENAME)
     missing_denominator_frame = _load_csv_frame(MISSING_DENOMINATOR_FILENAME)
+    sku_targeted_diagnostic = _safe_json_load(_output_dir() / SKU_TARGETED_DIAGNOSTIC_JSON_FILENAME)
+    sku_targeted_diagnostic_frame = _load_csv_frame(SKU_TARGETED_DIAGNOSTIC_CSV_FILENAME)
 
     if page == "API Health":
         st.subheader("Token and endpoint health")
@@ -126,15 +132,23 @@ def main() -> None:
     elif page == "API Return Intelligence":
         st.subheader("API Return Intelligence")
         denominator_status = (return_rate_json or {}).get("denominator_status") or (denominator_json or {}).get("denominator_status") or "MISSING_DENOMINATOR"
+        denominator_mode_used = (return_rate_json or {}).get("denominator_mode") or (denominator_json or {}).get("denominator_mode") or (sku_targeted_diagnostic or {}).get("denominator_mode") or "MISSING_DENOMINATOR"
         order_denominator_rows = _safe_int((denominator_json or {}).get("order_item_rows"))
         return_summary_rows = _safe_int((overlap_json or return_rate_json or {}).get("return_summary_rows"))
         denominator_summary_rows = _safe_int((overlap_json or return_rate_json or {}).get("denominator_summary_rows"))
         overlap_sku_count = _safe_int((overlap_json or return_rate_json or {}).get("overlap_sku_count"))
         overlap_fsn_count = _safe_int((overlap_json or return_rate_json or {}).get("overlap_fsn_count"))
+        overlap_before = _safe_int((overlap_json or return_rate_json or {}).get("overlap_before"))
+        overlap_after = _safe_int((overlap_json or return_rate_json or {}).get("overlap_after"))
         populated_rate_rows = _safe_int((overlap_json or return_rate_json or {}).get("populated_rate_rows"))
         missing_denominator_rows = _safe_int((overlap_json or return_rate_json or {}).get("missing_denominator_return_rows"))
         customer_rate_populated = _safe_int((return_rate_json or {}).get("customer_return_rate_populated_count"))
         courier_rate_populated = _safe_int((return_rate_json or {}).get("courier_return_rate_populated_count"))
+        wider_mode_order_rows = _safe_int((return_rate_json or denominator_json or {}).get("wider_mode_order_rows"))
+        sku_targeted_order_rows = _safe_int((return_rate_json or denominator_json or {}).get("sku_targeted_order_rows"))
+        if denominator_detail_frame is not None and not denominator_detail_frame.empty and "denominator_source" in denominator_detail_frame.columns:
+            wider_mode_order_rows = wider_mode_order_rows or int((denominator_detail_frame["denominator_source"].fillna("").isin(["wider", "standard"])).sum())
+            sku_targeted_order_rows = sku_targeted_order_rows or int((denominator_detail_frame["denominator_source"].fillna("") == "sku-targeted").sum())
         customer_return_rows = _safe_int((summary_json or {}).get("customer_return_rows"))
         courier_return_rows = _safe_int((summary_json or {}).get("courier_return_rows"))
         total_return_rows = _safe_int((summary_json or {}).get("total_return_rows"))
@@ -153,19 +167,33 @@ def main() -> None:
             st.info("Run the return-rate build first to populate the safe output files.")
 
         metric_cols = st.columns(10)
-        metric_cols[0].metric("Denominator status", denominator_status)
+        metric_cols[0].metric("Denominator mode", denominator_mode_used)
         metric_cols[1].metric("Order denominator rows", order_denominator_rows)
-        metric_cols[2].metric("Return summary rows", return_summary_rows)
-        metric_cols[3].metric("Denominator summary rows", denominator_summary_rows)
-        metric_cols[4].metric("Overlap SKU count", overlap_sku_count)
-        metric_cols[5].metric("Overlap FSN count", overlap_fsn_count)
-        metric_cols[6].metric("Populated rate rows", populated_rate_rows)
-        metric_cols[7].metric("Missing denominator rows", missing_denominator_rows)
-        metric_cols[8].metric("Customer rate rows", customer_rate_populated)
-        metric_cols[9].metric("Courier rate rows", courier_rate_populated)
+        metric_cols[2].metric("Wider rows", wider_mode_order_rows)
+        metric_cols[3].metric("SKU-targeted rows", sku_targeted_order_rows)
+        metric_cols[4].metric("Return summary rows", return_summary_rows)
+        metric_cols[5].metric("Denominator summary rows", denominator_summary_rows)
+        metric_cols[6].metric("Overlap SKU count", overlap_sku_count)
+        metric_cols[7].metric("Overlap FSN count", overlap_fsn_count)
+        metric_cols[8].metric("Populated rate rows", populated_rate_rows)
+        metric_cols[9].metric("Missing denominator rows", missing_denominator_rows)
+        extra_metric_cols = st.columns(4)
+        extra_metric_cols[0].metric("Customer rate rows", customer_rate_populated)
+        extra_metric_cols[1].metric("Courier rate rows", courier_rate_populated)
+        extra_metric_cols[2].metric("Overlap before", overlap_before)
+        extra_metric_cols[3].metric("Overlap after", overlap_after)
 
         st.caption("Customer return % is product/listing/QC risk. Courier return % is logistics/RTO risk. Total return % is operational pressure only.")
         st.caption(f"Customer return rows: {customer_return_rows} | Courier return rows: {courier_return_rows} | Total return rows: {total_return_rows} | Comments available: {comments_found_count}")
+        if sku_targeted_diagnostic:
+            st.caption(
+                "SKU-targeted diagnostic: "
+                f"requested={sku_targeted_diagnostic.get('sku_count_requested', 0)} "
+                f"tested={sku_targeted_diagnostic.get('sku_count_tested', 0)} "
+                f"success={sku_targeted_diagnostic.get('sku_success_count', 0)} "
+                f"no_rows={sku_targeted_diagnostic.get('sku_no_rows_count', 0)} "
+                f"errors={sku_targeted_diagnostic.get('sku_error_count', 0)}"
+            )
 
         if order_search_diagnostic:
             best_variant = order_search_diagnostic.get("best_variant") or {}
@@ -203,6 +231,7 @@ def main() -> None:
                 "customer_return_risk_level",
                 "courier_return_risk_level",
                 "total_return_pressure_level",
+                "denominator_status",
             ]
             existing_rate_columns = [column for column in rate_columns if column in return_rate_frame.columns]
             st.dataframe(return_rate_frame[existing_rate_columns], use_container_width=True)
@@ -232,34 +261,49 @@ def main() -> None:
         if detail_frame.empty:
             st.info("No detail rows found yet.")
         else:
-            st.subheader("Detail rows")
+            st.subheader("Detail comments and reasons")
             detail_columns = [
                 "return_source",
                 "return_id",
                 "order_item_id",
-                "order_id",
                 "sku",
                 "fsn",
-                "listing_id",
                 "product_title",
                 "return_reason",
                 "return_sub_reason",
                 "comments",
                 "comments_present",
-                "return_status",
-                "order_status",
-                "shipment_status",
                 "join_status",
-                "created_at",
-                "modified_at",
-                "fetched_at",
             ]
             existing_columns = [column for column in detail_columns if column in detail_frame.columns]
             st.dataframe(detail_frame[existing_columns], use_container_width=True)
 
+        if not denominator_detail_frame.empty and "denominator_source" in denominator_detail_frame.columns:
+            st.subheader("Denominator detail")
+            denominator_columns = [
+                "denominator_source",
+                "denominator_target_sku",
+                "order_item_id",
+                "order_id",
+                "shipment_id",
+                "sku",
+                "fsn",
+                "listing_id",
+                "product_title",
+                "order_date",
+                "order_status",
+                "shipment_status",
+                "courier_return",
+                "quantity",
+                "fetched_at",
+            ]
+            existing_denominator_columns = [column for column in denominator_columns if column in denominator_detail_frame.columns]
+            st.dataframe(denominator_detail_frame[existing_denominator_columns], use_container_width=True)
+
         st.caption(f"Summary JSON: {RETURN_SUMMARY_JSON_FILENAME}")
         st.caption(f"Denominator summary JSON: {DENOMINATOR_JSON_FILENAME}")
         st.caption(f"Return-rate JSON: {RETURN_RATE_JSON_FILENAME}")
+        st.caption(f"SKU-targeted diagnostic JSON: {SKU_TARGETED_DIAGNOSTIC_JSON_FILENAME}")
         st.caption(f"Order search diagnostic JSON: {ORDER_SEARCH_DIAGNOSTIC_FILENAME}")
         st.caption(f"Detail CSV: {RETURN_DETAIL_FILENAME}")
 

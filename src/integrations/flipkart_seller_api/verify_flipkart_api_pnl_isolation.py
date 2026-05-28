@@ -58,6 +58,7 @@ def run_checks() -> dict[str, Any]:
     checks["return_rates_cli_exists"] = (REPO_ROOT / "src/integrations/flipkart_seller_api/build_return_rates.py").exists()
     checks["order_denominator_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator.ps1").exists()
     checks["order_denominator_wider_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_wider.ps1").exists()
+    checks["order_denominator_sku_targeted_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_denominator_sku_targeted.ps1").exists()
     checks["order_search_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_order_search_diagnostic.ps1").exists()
     checks["return_rates_helper_exists"] = (REPO_ROOT / "run_flipkart_api_return_rates.ps1").exists()
     checks["token_diagnostic_helper_exists"] = (REPO_ROOT / "run_flipkart_api_token_diagnostic.ps1").exists()
@@ -122,6 +123,8 @@ def _safe_output_files_redacted() -> bool:
         output_dir / "api_order_denominator_summary.json",
         output_dir / "api_order_search_diagnostic.csv",
         output_dir / "api_order_search_diagnostic.json",
+        output_dir / "api_sku_targeted_denominator_diagnostic.csv",
+        output_dir / "api_sku_targeted_denominator_diagnostic.json",
         output_dir / "api_return_rate_summary.csv",
         output_dir / "api_return_rate_summary.json",
         output_dir / "api_return_rate_overlap_diagnostic.json",
