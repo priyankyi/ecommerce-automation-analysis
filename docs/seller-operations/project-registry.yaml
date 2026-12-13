@@ -73,7 +73,7 @@ repositories:
     indexed_at: "2026-12-13T13:17:59.786835Z"
     github_main_at_baseline: "ec8d0380f14093f7326aeab7f88ebbf7bbfc4c10"
     source_path: "webapp/AutoDrive.gs"
-    coverage_gap: "Local POD tooling and paired web app artifacts found. Apps Script deployment provenance not verified."
+    coverage_gap: "Bound Claim Register Apps Script v18 verified. Deployed upload and review source differs from checked-in snapshots."
   - full_name: "priyankyi/SparkWorld-AutoDrive"
     repository_id: "5bc738ba-2f71-4df6-92a3-6249d03ba563"
     role: "Android implementation and app engineering"
@@ -101,10 +101,15 @@ additional_source:
     repository: priyankyi/Snapdeal-and-POD
     version_control_path: webapp/
     snapshot_commit: "ec8d0380f14093f7326aeab7f88ebbf7bbfc4c10"
-    deployment_project_version: null
+    deployed_project_history_url: "https://script.google.com/u/0/home/projects/1cJX2m55CBZ_Jnx7Qh9tyZR4mZ4kVUiphquytrXIIfW6teq5HtKdWJDB8/projecthistory"
+    deployed_project_version: 18
+    deployment_label: "POD gallery exact AWB lookup for Android 0.7.4"
+    parcel_protocol: 3
+    deployed_git_commit: null
   android_development_source:
     computer: DESKTOP-C24MGB1
     path: "Documents/Codex/2026-11-28/verify-the-hostname-is-desktop-c24mgb1/work/source"
     version_name: "0.7.6"
     local_git_commit: null
     device_build_commit: null
+    working_source_matches_snapdeal_android_snapshot_for: [app/build.gradle, DriveUpload.java]
