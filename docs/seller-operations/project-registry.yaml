@@ -1,0 +1,110 @@
+# Baseline recorded before the routing documentation change.
+observed_on: "2026-12-13"
+workspace:
+  name: "PRIYANK's workspace"
+  handle: priyank-s-workspace-ddd86f
+  plan_observed: Pro
+combined_graph:
+  name: SPARKWORLD Seller Operations
+  repository_id: "97ce4daa-afde-439b-acb4-ec5b07bde449"
+  kind: workspace
+  console_url: "https://app.graphify.com/priyank-s-workspace/graph/cross?group=97ce4daa-afde-439b-acb4-ec5b07bde449&title=SPARKWORLD%20Seller%20Operations"
+  initial_build_id: "99f02953-98af-4ab4-b682-4544b08897d6"
+  memory_routing: explicit_member_recall
+  members:
+    - "42ef7b8b-fb29-48d4-b36c-06cea1a7ded9"
+    - "0d5d674e-ab24-415e-b4fe-e6244a9b0e49"
+    - "c87d7e03-e23c-42d8-ad10-ac465c52feea"
+    - "7e7b72b5-53d9-4cef-bc69-e273a588fa3f"
+    - "d4973b3a-4556-40f5-b8a7-b36d78bc5bb7"
+    - "5bc738ba-2f71-4df6-92a3-6249d03ba563"
+repositories:
+  - full_name: "priyankyi/Amazon-Seller-Account"
+    repository_id: "42ef7b8b-fb29-48d4-b36c-06cea1a7ded9"
+    role: "Amazon operating knowledge"
+    index_status: ready
+    queryable: true
+    indexed_branch: main
+    indexed_commit: "032d7ac36011049747ebccd943e9b3097b56219a"
+    indexed_at: "2026-12-13T12:27:55.545829Z"
+    github_main_at_baseline: "032d7ac36011049747ebccd943e9b3097b56219a"
+    source_path: "knowledge.py"
+    coverage_gap: "No checkout found on the checked PC. SP-API reporting implementation is in a separate repository."
+  - full_name: "priyankyi/ecommerce-automation-analysis"
+    repository_id: "0d5d674e-ab24-415e-b4fe-e6244a9b0e49"
+    role: "Analytics and master-data implementation. Historical mixed-project notes"
+    index_status: ready
+    queryable: true
+    indexed_branch: main
+    indexed_commit: "ce3cbe28e8930a89e38de04c7dd0e089295741e1"
+    indexed_at: "2026-11-29T15:52:06.549821Z"
+    github_main_at_baseline: "ce3cbe28e8930a89e38de04c7dd0e089295741e1"
+    source_path: "src/import_master_skus.py"
+    coverage_gap: "Verified checkout on DESKTOP-C24MGB1. Live Sheets and dashboard versions not checked."
+  - full_name: "priyankyi/Flipkart-Seller-Account"
+    repository_id: "c87d7e03-e23c-42d8-ad10-ac465c52feea"
+    role: "Flipkart and Shopsy operating knowledge and monitor outcomes"
+    index_status: ready
+    queryable: true
+    indexed_branch: main
+    indexed_commit: "a81078fd77d26675e439f31ac6463fd248f9275d"
+    indexed_at: "2026-12-13T13:07:23.013491Z"
+    github_main_at_baseline: "a81078fd77d26675e439f31ac6463fd248f9275d"
+    source_path: "GRAPHIFY_REPORT.md"
+    coverage_gap: "Local operating files found. No Git checkout there. Live seller status not checked."
+  - full_name: "priyankyi/myntra-seller-automation"
+    repository_id: "7e7b72b5-53d9-4cef-bc69-e273a588fa3f"
+    role: "Myntra integration research and in-scope decisions"
+    index_status: ready
+    queryable: true
+    indexed_branch: main
+    indexed_commit: "2a8530677a52c73b5e86dd869447571fb3100c18"
+    indexed_at: "2026-12-13T12:06:29.660848Z"
+    github_main_at_baseline: "2a8530677a52c73b5e86dd869447571fb3100c18"
+    source_path: "docs/support-tickets.md"
+    coverage_gap: "No checkout found on the checked PC. Seller-specific API access remains unverified."
+  - full_name: "priyankyi/Snapdeal-and-POD"
+    repository_id: "d4973b3a-4556-40f5-b8a7-b36d78bc5bb7"
+    role: "Snapdeal claims and shared POD workflow"
+    index_status: ready
+    queryable: true
+    indexed_branch: main
+    indexed_commit: "ec8d0380f14093f7326aeab7f88ebbf7bbfc4c10"
+    indexed_at: "2026-12-13T13:17:59.786835Z"
+    github_main_at_baseline: "ec8d0380f14093f7326aeab7f88ebbf7bbfc4c10"
+    source_path: "webapp/AutoDrive.gs"
+    coverage_gap: "Local POD tooling and paired web app artifacts found. Apps Script deployment provenance not verified."
+  - full_name: "priyankyi/SparkWorld-AutoDrive"
+    repository_id: "5bc738ba-2f71-4df6-92a3-6249d03ba563"
+    role: "Android implementation and app engineering"
+    index_status: ready
+    queryable: true
+    indexed_branch: main
+    indexed_commit: "0d86124471d5e42c3b1a03ed9893d42d8a4c0341"
+    indexed_at: "2026-12-01T03:22:41.699348Z"
+    github_main_at_baseline: "0d86124471d5e42c3b1a03ed9893d42d8a4c0341"
+    source_path: "app/src/main/java/in/sparkworld/returnsdesk/DriveUpload.java"
+    coverage_gap: "Originless 0.3 snapshot and non-Git 0.7.6 working source found. Promoted Android repo is 0.4. Installed versions not checked."
+excluded:
+  - full_name: priyankyi/X-Bin-Patch
+    repository_id: "9f9c2632-8bae-444e-a01d-c925f7672c5f"
+    reason: "Inspected Mega.nz bot deployer repository. No seller dependency demonstrated."
+additional_source:
+  amazon_india_sp_api_reporting:
+    repository: priyankyi/sparkworld-amazon-sp-api
+    graphify_repository_id: null
+    main_commit: "e57119a5bdfee920c76c199a06550a1c4cb5b47e"
+    source_path: Connect-AmazonReporting.ps1
+    running_copy_commit: null
+    status: "Source inspected. Console showed unindexed. Candidate for a later membership change."
+  paired_apps_script:
+    repository: priyankyi/Snapdeal-and-POD
+    version_control_path: webapp/
+    snapshot_commit: "ec8d0380f14093f7326aeab7f88ebbf7bbfc4c10"
+    deployment_project_version: null
+  android_development_source:
+    computer: DESKTOP-C24MGB1
+    path: "Documents/Codex/2026-11-28/verify-the-hostname-is-desktop-c24mgb1/work/source"
+    version_name: "0.7.6"
+    local_git_commit: null
+    device_build_commit: null
